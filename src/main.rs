@@ -153,6 +153,7 @@ struct Lan {
     port: u16,           // öffentlicher Port (Vorschaltung)
     fp: String,
     peers: net::Peers,
+    seen: net::Seen,
     stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -768,6 +769,7 @@ fn lan_info(st: &St) -> serde_json::Value {
         "fp": st.lan.as_ref().map(|l| l.fp.clone()), "auto": lan_auto_flag(st),
         "ips": net::local_ips().len(), "port_wanted": LAN_PORT,
         "failed": st.lan_alerts, "last_ip": st.lan_last_ip,
+        "seen": st.lan.as_ref().map(|l| l.seen.lock().map(|q| q.iter().rev().map(|(t, ip, w)| serde_json::json!({ "ago": now().saturating_sub(*t), "ip": ip, "what": w })).collect::<Vec<_>>()).unwrap_or_default()),
         "firewall": st.lan.as_ref().map(|l| firewall_state(l.port)),
     })
 }
@@ -828,10 +830,11 @@ fn lan_enable(st: &mut St) -> Result<(), String> {
     let s2 = server.clone();
     std::thread::spawn(move || lan_listener(s2, tx));
     let peers: net::Peers = Arc::default();
+    let seen: net::Seen = Arc::default();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
-        let (p, s) = (peers.clone(), stop.clone());
-        std::thread::spawn(move || net::run_front(front, inner, port, p, s));
+        let (p, v, s) = (peers.clone(), seen.clone(), stop.clone());
+        std::thread::spawn(move || net::run_front(front, inner, port, p, v, s));
     }
     log(&format!(
         "Netzwerk-Zugang an: https://…:{port}/ (nur private Netze)"
@@ -841,6 +844,7 @@ fn lan_enable(st: &mut St) -> Result<(), String> {
         port,
         fp: cert.fp,
         peers,
+        seen,
         stop,
     });
     Ok(())

@@ -3,7 +3,7 @@
 // (2FA-Codes) und die Zwischenablage nur in "sicheren Kontexten" bereit, nicht für http://192.168.x.x.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -113,6 +113,20 @@ pub fn host_ok(host: &str, port: u16) -> bool {
 // die echte Client-Adresse merkt sich die Vorschaltung unter dem lokalen Port der weitergeleiteten Verbindung.
 
 pub type Peers = Arc<Mutex<HashMap<u16, SocketAddr>>>;
+/// Letzte Verbindungsversuche (Unix-Zeit, Adresse, Art): zeigt am Gerät, ob ein anderes Gerät überhaupt ankommt.
+pub type Seen = Arc<Mutex<VecDeque<(u64, String, &'static str)>>>;
+
+fn note(seen: &Seen, ip: IpAddr, what: &'static str) {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if let Ok(mut q) = seen.lock() {
+        q.push_back((t, ip.to_string(), what));
+        while q.len() > 8 {
+            q.pop_front();
+        }
+    }
+}
 static CONNS: AtomicUsize = AtomicUsize::new(0);
 const MAX_CONNS: usize = 256;
 const IDLE: Duration = Duration::from_secs(120);
@@ -182,25 +196,42 @@ fn tunnel(c: TcpStream, client: SocketAddr, inner: u16, peers: &Peers) {
 }
 
 /// Nimmt Verbindungen auf dem öffentlichen Port an (blockiert, bis `stop` gesetzt und eine Verbindung eingegangen ist).
-pub fn run_front(l: TcpListener, inner: u16, port: u16, peers: Peers, stop: Arc<AtomicBool>) {
+pub fn run_front(
+    l: TcpListener,
+    inner: u16,
+    port: u16,
+    peers: Peers,
+    seen: Seen,
+    stop: Arc<AtomicBool>,
+) {
     for c in l.incoming() {
         if stop.load(Ordering::Relaxed) {
             break;
         }
         let Ok(c) = c else { continue };
         let Ok(client) = c.peer_addr() else { continue };
-        if !is_private(client.ip()) || CONNS.load(Ordering::Relaxed) >= MAX_CONNS {
-            continue; // fremdes Netz oder zu viele offene Verbindungen: Verbindung wird sofort geschlossen
+        if !is_private(client.ip()) {
+            note(&seen, client.ip(), "abgewiesen (kein privates Netz)");
+            continue;
+        }
+        if CONNS.load(Ordering::Relaxed) >= MAX_CONNS {
+            continue; // zu viele offene Verbindungen: sofort schließen
         }
         CONNS.fetch_add(1, Ordering::Relaxed);
-        let peers = peers.clone();
+        let (peers, seen) = (peers.clone(), seen.clone());
         std::thread::spawn(move || {
             let _ = c.set_read_timeout(Some(Duration::from_secs(10)));
             let mut first = [0u8; 1];
             match c.peek(&mut first) {
-                Ok(1) if first[0] == 0x16 => tunnel(c, client, inner, &peers),
-                Ok(1) => redirect(c, port),
-                _ => {}
+                Ok(1) if first[0] == 0x16 => {
+                    note(&seen, client.ip(), "https");
+                    tunnel(c, client, inner, &peers)
+                }
+                Ok(1) => {
+                    note(&seen, client.ip(), "http, auf https umgeleitet");
+                    redirect(c, port)
+                }
+                _ => note(&seen, client.ip(), "verbunden, aber keine Daten gesendet"),
             }
             CONNS.fetch_sub(1, Ordering::Relaxed);
         });

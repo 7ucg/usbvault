@@ -3,7 +3,7 @@ import qrcode from 'qrcode-generator'
 import Icon from './Icon'
 import { api, getJson } from './lib'
 
-interface LanInfo { on: boolean; port: number | null; urls: string[]; fp: string | null; auto: boolean; ips: number; port_wanted: number; failed: number; last_ip: string | null; firewall: 'open' | 'closed' | 'none' | 'unknown' | null }
+interface LanInfo { on: boolean; port: number | null; urls: string[]; fp: string | null; auto: boolean; ips: number; port_wanted: number; failed: number; last_ip: string | null; seen: { ago: number; ip: string; what: string }[] | null; firewall: 'open' | 'closed' | 'none' | 'unknown' | null }
 
 function Qr({ text }: { text: string }) {
   let svg = ''
@@ -15,7 +15,11 @@ function Qr({ text }: { text: string }) {
 export default function Net({ say }: { say: (m: string) => void }) {
   const [i, setI] = useState<LanInfo | null>(null)
   const [busy, setBusy] = useState(false)
-  useEffect(() => { getJson<LanInfo>('/api/lan').then(setI).catch(() => {}) }, [])
+  useEffect(() => {
+    const load = () => getJson<LanInfo>('/api/lan').then(setI).catch(() => {})
+    load(); const t = setInterval(load, 3000) // zeigt neue Verbindungen aus dem Netzwerk sofort
+    return () => clearInterval(t)
+  }, [])
 
   async function act(path: string, body?: string, ok?: string) {
     setBusy(true)
@@ -52,6 +56,12 @@ export default function Net({ say }: { say: (m: string) => void }) {
           </div>
         )}
         {i.firewall === 'open' && <p className="small ok-t" style={{ margin: 0 }}><Icon n="check" s={14} /> Firewall: Port {i.port} ist offen, andere Geräte im Netzwerk kommen durch.</p>}
+        <div>
+          <b className="small">Letzte Verbindungen aus dem Netzwerk</b>
+          {i.seen?.length
+            ? <ul className="small" style={{ margin: '4px 0', paddingLeft: 18 }}>{i.seen.slice(0, 5).map((s, k) => <li key={k}><code>{s.ip}</code> · {s.what} · vor {s.ago} s</li>)}</ul>
+            : <p className="mut small" style={{ margin: '4px 0' }}>Noch nichts angekommen. Öffne die Adresse jetzt auf dem anderen Gerät: Taucht es hier nicht auf, erreicht die Verbindung diesen Rechner nicht (Netzwerk oder Firewall), und es liegt nicht am Programm.</p>}
+        </div>
         <div>
           <b className="small">Fingerabdruck des Zertifikats</b>
           <p className="mono small" style={{ margin: '4px 0', wordBreak: 'break-all' }}>{i.fp}</p>
