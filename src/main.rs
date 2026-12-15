@@ -719,10 +719,22 @@ fn lan_auto(st: &mut St) {
     }
 }
 
-/// Firewall des Rechners (nur firewalld unter Linux): "open", "closed", "none" (keine/andere Firewall) oder "unknown".
+/// UFW ist eingeschaltet (Konfiguration, lesbar ohne Root). UFW kann Verbindungen blocken, selbst wenn firewalld den Port offen hält.
+fn ufw_enabled() -> bool {
+    cfg!(target_os = "linux")
+        && fs::read_to_string("/etc/ufw/ufw.conf").is_ok_and(|t| {
+            t.lines()
+                .any(|l| l.trim().eq_ignore_ascii_case("ENABLED=yes"))
+        })
+}
+
+/// Firewall des Rechners (nur Linux): "ufw" (aktiv, Port evtl. gesperrt), "open"/"closed" (firewalld), "none" (keine bekannte Firewall) oder "unknown".
 fn firewall_state(port: u16) -> &'static str {
     if !cfg!(target_os = "linux") {
         return "unknown";
+    }
+    if ufw_enabled() {
+        return "ufw";
     }
     let run = |args: &[&str]| Command::new("firewall-cmd").args(args).output();
     match run(&["--state"]) {
@@ -737,20 +749,60 @@ fn firewall_state(port: u16) -> &'static str {
     }
 }
 
-/// Port in der Firewall öffnen (firewalld, nur bis zum Neustart; das Passwortfenster des Systems fragt der Nutzer am Gerät).
+/// UFW-Regeln: Port nur für das eigene Heimnetz (/24 jeder eigenen Adresse) freigeben.
+fn ufw_rules(ips: &[std::net::Ipv4Addr], port: u16) -> Vec<Vec<String>> {
+    let mut nets: Vec<String> = ips
+        .iter()
+        .map(|a| {
+            let o = a.octets();
+            format!("{}.{}.{}.0/24", o[0], o[1], o[2])
+        })
+        .collect();
+    nets.sort();
+    nets.dedup();
+    nets.into_iter()
+        .map(|n| {
+            [
+                "ufw",
+                "allow",
+                "from",
+                &n,
+                "to",
+                "any",
+                "port",
+                &port.to_string(),
+                "proto",
+                "tcp",
+            ]
+            .map(String::from)
+            .to_vec()
+        })
+        .collect()
+}
+
+/// Port in der Firewall öffnen (UFW oder firewalld; das Passwortfenster des Systems fragt den Nutzer am Gerät). Bei firewalld nur bis zum Neustart.
 fn firewall_open(port: u16) -> Result<(), String> {
-    let o = Command::new("pkexec")
-        .args(["firewall-cmd", &format!("--add-port={port}/tcp")])
-        .output()
-        .map_err(|e| format!("pkexec nicht verfügbar: {e}"))?;
-    if o.status.success() {
-        Ok(())
+    let cmds: Vec<Vec<String>> = if ufw_enabled() {
+        ufw_rules(&net::local_ips(), port)
     } else {
-        Err(format!(
-            "Firewall nicht geändert: {}",
-            String::from_utf8_lossy(&o.stderr).trim()
-        ))
+        vec![vec![
+            "firewall-cmd".into(),
+            format!("--add-port={port}/tcp"),
+        ]]
+    };
+    for args in cmds {
+        let o = Command::new("pkexec")
+            .args(&args)
+            .output()
+            .map_err(|e| format!("pkexec nicht verfügbar: {e}"))?;
+        if !o.status.success() {
+            return Err(format!(
+                "Firewall nicht geändert: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            ));
+        }
     }
+    Ok(())
 }
 
 fn lan_info(st: &St) -> serde_json::Value {
@@ -2019,6 +2071,20 @@ mod tests {
             secret: secret.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn ufw_rules_cover_each_home_subnet_once() {
+        let ips: Vec<std::net::Ipv4Addr> = ["192.168.178.49", "192.168.178.42", "10.0.5.7"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let r = ufw_rules(&ips, 47832);
+        assert_eq!(r.len(), 2, "ein Eintrag je Teilnetz");
+        assert_eq!(
+            r[1].join(" "),
+            "ufw allow from 192.168.178.0/24 to any port 47832 proto tcp"
+        );
     }
 
     #[test]

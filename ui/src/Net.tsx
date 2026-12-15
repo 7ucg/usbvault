@@ -3,7 +3,7 @@ import qrcode from 'qrcode-generator'
 import Icon from './Icon'
 import { api, getJson } from './lib'
 
-interface LanInfo { on: boolean; port: number | null; urls: string[]; fp: string | null; auto: boolean; ips: number; port_wanted: number; failed: number; last_ip: string | null; seen: { ago: number; ip: string; what: string }[] | null; firewall: 'open' | 'closed' | 'none' | 'unknown' | null }
+interface LanInfo { on: boolean; port: number | null; urls: string[]; fp: string | null; auto: boolean; ips: number; port_wanted: number; failed: number; last_ip: string | null; seen: { ago: number; ip: string; what: string }[] | null; firewall: 'open' | 'closed' | 'ufw' | 'none' | 'unknown' | null }
 
 function Qr({ text }: { text: string }) {
   let svg = ''
@@ -48,10 +48,10 @@ export default function Net({ say }: { say: (m: string) => void }) {
           {i.urls.map(u => <div key={u} className="netrow"><code>{u}</code><button className="btn" onClick={() => copy(u)}><Icon n="copy" s={14} /> Kopieren</button></div>)}
         </div>
         {i.urls[0] && <div className="netqrbox"><Qr text={i.urls[0]} /><span className="mut small">Mit der Handy-Kamera scannen, um die erste Adresse zu öffnen.</span></div>}
-        {i.firewall === 'closed' && (
+        {(i.firewall === 'closed' || i.firewall === 'ufw') && (
           <div className="warn-box">
-            <b><Icon n="warn" s={14} /> Die Firewall blockiert wahrscheinlich Port {i.port}.</b>
-            <span className="small">Andere Geräte erreichen die Adresse dann nicht. Ich kann den Port bis zum nächsten Neustart des Rechners öffnen (das Passwortfenster deines Systems fragt dich).</span>
+            <b><Icon n="warn" s={14} /> {i.firewall === 'ufw' ? `UFW ist auf diesem Rechner aktiv und blockiert Port ${i.port} wahrscheinlich.` : `Die Firewall blockiert wahrscheinlich Port ${i.port}.`}</b>
+            <span className="small">Andere Geräte erreichen die Adresse dann nicht. {i.firewall === 'ufw' ? 'Ich kann den Port nur für dein Heimnetz freigeben (das Passwortfenster deines Systems fragt dich). Die Regel bleibt dauerhaft.' : 'Ich kann den Port bis zum nächsten Neustart des Rechners öffnen (das Passwortfenster deines Systems fragt dich).'}</span>
             <div><button className="btn primary" disabled={busy} onClick={() => act('/api/lan/firewall', undefined, 'Port ist in der Firewall geöffnet')}>Port in der Firewall öffnen</button></div>
           </div>
         )}
@@ -77,7 +77,7 @@ export default function Net({ say }: { say: (m: string) => void }) {
           <li>Nur Geräte aus privaten Netzen werden angenommen. Stick einrichten, Beenden und Bitwarden-Anbindung gibt es über das Netzwerk nicht, und einen neuen Tresor kann man nur an diesem Gerät anlegen.</li>
           <li>Handy nicht erreichbar? Es muss im selben WLAN/LAN sein wie dieser Rechner (nicht im Gastnetz, nicht über mobile Daten, ohne VPN). Manche Router (z. B. Fritz!Box-Gastzugang) trennen WLAN-Geräte voneinander. Tippst du die Adresse von Hand ein, wird auch ein fehlendes <code>https://</code> automatisch ergänzt.</li>
           <li>„Sperren“ sperrt den Tresor für alle Geräte. Mit „Beenden“ oder dem Abziehen des Sticks ist der Zugang weg.</li>
-          <li>Das Programm lauscht auf allen Netzwerkschnittstellen. Erreichen andere Geräte die Adresse trotzdem nicht, blockiert die Firewall den Port {i?.port ?? i?.port_wanted ?? 47832}. Windows fragt beim ersten Mal („Zugriff zulassen“, nur private Netzwerke). Andere Linux-Firewalls: Port {i?.port ?? i?.port_wanted ?? 47832}/tcp freigeben (z. B. <code>sudo ufw allow {i?.port ?? i?.port_wanted ?? 47832}/tcp</code>).</li>
+          <li>Das Programm lauscht auf allen Netzwerkschnittstellen. Erreichen andere Geräte die Adresse trotzdem nicht, blockiert die Firewall den Port {i?.port ?? i?.port_wanted ?? 47832}. Windows fragt beim ersten Mal („Zugriff zulassen“, nur private Netzwerke). Von Hand bei UFW: <code>sudo ufw allow from 192.168.0.0/16 to any port {i?.port ?? i?.port_wanted ?? 47832} proto tcp</code> (Adressbereich an dein Netz anpassen).</li>
         </ul>
       </details>
     </section>
