@@ -1,0 +1,221 @@
+// Optionaler Zugriff aus dem lokalen Netzwerk: HTTPS mit selbst erzeugtem Zertifikat.
+// HTTPS ist Pflicht: Passwörter dürfen nicht im Klartext durchs WLAN, und Browser stellen Web Crypto
+// (2FA-Codes) und die Zwischenablage nur in "sicheren Kontexten" bereit, nicht für http://192.168.x.x.
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+
+/// Nur Adressen aus privaten Netzen (RFC 1918, Link-Local, ULA) oder Loopback. Alles andere (z. B. per Portweiterleitung) wird abgewiesen.
+pub fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => a.is_private() || a.is_loopback() || a.is_link_local(),
+        IpAddr::V6(a) => {
+            let s = a.segments()[0];
+            a.is_loopback() || (s & 0xfe00) == 0xfc00 || (s & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Hauptadresse im LAN: Der Kernel wählt beim "Verbinden" eines UDP-Sockets die Ausgangsadresse. Es werden keine Pakete gesendet.
+fn primary_ip() -> Option<Ipv4Addr> {
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    match s.local_addr().ok()?.ip() {
+        IpAddr::V4(a) if !a.is_loopback() && !a.is_unspecified() => Some(a),
+        _ => None,
+    }
+}
+
+/// Lokale IPv4-Adressen aus /proc/net/fib_trie (Linux).
+fn parse_fib_trie(t: &str) -> Vec<Ipv4Addr> {
+    let mut out = vec![];
+    let mut last: Option<Ipv4Addr> = None;
+    for l in t.lines() {
+        let l = l.trim();
+        if let Some(r) = l.strip_prefix("|-- ") {
+            last = r.trim().parse().ok();
+        } else if l.contains("/32 host LOCAL") {
+            if let Some(a) = last {
+                if !out.contains(&a) {
+                    out.push(a);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Alle eigenen privaten, nicht-Loopback-IPv4-Adressen, die Hauptadresse zuerst.
+pub fn local_ips() -> Vec<Ipv4Addr> {
+    let mut v: Vec<Ipv4Addr> = primary_ip().into_iter().collect();
+    if let Ok(t) = std::fs::read_to_string("/proc/net/fib_trie") {
+        for a in parse_fib_trie(&t) {
+            if !v.contains(&a) {
+                v.push(a);
+            }
+        }
+    }
+    v.retain(|a| !a.is_loopback() && (a.is_private() || a.is_link_local()));
+    v
+}
+
+pub fn hostname() -> Option<String> {
+    let h = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .or_else(|| std::env::var("HOSTNAME").ok())?;
+    let h = h.trim().to_lowercase();
+    (!h.is_empty()
+        && h.len() < 64
+        && h.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.'))
+    .then_some(h)
+}
+
+/// Namen, die das Zertifikat abdeckt (und damit auch die erlaubten Host-Header).
+pub fn local_names() -> Vec<String> {
+    let mut v: Vec<String> = local_ips().iter().map(|a| a.to_string()).collect();
+    if let Some(h) = hostname() {
+        if !h.contains('.') {
+            v.push(format!("{h}.local")); // mDNS-Name nur für einfache Rechnernamen
+        }
+        v.push(h);
+    }
+    v.push("localhost".into());
+    v.push("127.0.0.1".into());
+    v
+}
+
+/// Host-Header für das Netzwerk-Interface: IP-Adresse aus privatem Netz oder der eigene Rechnername (Schutz gegen DNS-Rebinding:
+/// ein fremder Domainname, der auf eine private Adresse zeigt, hat einen anderen Host-Header und wird abgewiesen).
+pub fn host_ok(host: &str, port: u16) -> bool {
+    let Some((h, p)) = host.rsplit_once(':') else {
+        return false;
+    };
+    if p != port.to_string() {
+        return false;
+    }
+    if let Ok(ip) = h.parse::<Ipv4Addr>() {
+        return is_private(IpAddr::V4(ip));
+    }
+    let h = h.to_lowercase();
+    h == "localhost" || hostname().is_some_and(|n| h == n || h == format!("{n}.local"))
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Cert {
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub names: Vec<String>,
+    pub created: u64,
+    pub fp: String,
+}
+
+const VALID_DAYS: i64 = 800; // Apple akzeptiert höchstens 825 Tage
+pub const RENEW_AFTER: u64 = 700 * 86_400;
+
+/// Selbstsigniertes Zertifikat für die angegebenen Namen. fp = SHA-256 des Zertifikats (zum Vergleichen beim ersten Verbinden).
+pub fn make_cert(names: &[String], now: u64) -> Result<Cert, String> {
+    let mut p = rcgen::CertificateParams::new(names.to_vec());
+    let mut dn = rcgen::DistinguishedName::new();
+    dn.push(rcgen::DnType::CommonName, "USB Vault");
+    p.distinguished_name = dn;
+    let t = time::OffsetDateTime::now_utc();
+    p.not_before = t - time::Duration::days(1);
+    p.not_after = t + time::Duration::days(VALID_DAYS);
+    p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let c = rcgen::Certificate::from_params(p).map_err(|e| e.to_string())?;
+    let der = c.serialize_der().map_err(|e| e.to_string())?;
+    Ok(Cert {
+        cert_pem: c.serialize_pem().map_err(|e| e.to_string())?,
+        key_pem: c.serialize_private_key_pem(),
+        names: names.to_vec(),
+        created: now,
+        fp: fingerprint(&der),
+    })
+}
+
+pub fn fingerprint(der: &[u8]) -> String {
+    Sha256::digest(der)
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Passt ein gespeichertes Zertifikat noch (alle aktuellen Namen enthalten, nicht zu alt)?
+pub fn cert_usable(c: &Cert, names: &[String], now: u64) -> bool {
+    names.iter().all(|n| c.names.contains(n)) && now.saturating_sub(c.created) < RENEW_AFTER
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_ranges() {
+        for ok in [
+            "10.0.0.5",
+            "192.168.1.20",
+            "172.16.3.4",
+            "169.254.1.1",
+            "127.0.0.1",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            assert!(is_private(ok.parse().unwrap()), "{ok}");
+        }
+        for bad in [
+            "8.8.8.8",
+            "172.32.0.1",
+            "100.64.0.1",
+            "2001:db8::1",
+            "192.169.0.1",
+        ] {
+            assert!(!is_private(bad.parse().unwrap()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn host_header_rules() {
+        assert!(host_ok("192.168.1.20:47832", 47832));
+        assert!(host_ok("localhost:47832", 47832));
+        assert!(!host_ok("192.168.1.20:47831", 47832), "falscher Port");
+        assert!(!host_ok("8.8.8.8:47832", 47832), "öffentliche IP");
+        assert!(
+            !host_ok("evil.example.com:47832", 47832),
+            "fremder Name (DNS-Rebinding)"
+        );
+        assert!(!host_ok("192.168.1.20", 47832), "ohne Port");
+    }
+
+    #[test]
+    fn fib_trie_parse() {
+        let t = "Main:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 0.0.0.0\n        /0 universe UNICAST\n     +-- 192.168.1.0/24 2 0 2\n        |-- 192.168.1.0\n           /32 link BROADCAST\n        |-- 192.168.1.23\n           /32 host LOCAL\n        |-- 192.168.1.255\n           /32 link BROADCAST\n     +-- 127.0.0.0/8 2 0 2\n        |-- 127.0.0.1\n           /32 host LOCAL\n";
+        assert_eq!(
+            parse_fib_trie(t),
+            vec![
+                "192.168.1.23".parse::<Ipv4Addr>().unwrap(),
+                "127.0.0.1".parse().unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn cert_has_names_and_fingerprint() {
+        let n = vec![
+            "192.168.1.23".to_string(),
+            "mein-pc".to_string(),
+            "localhost".to_string(),
+        ];
+        let c = make_cert(&n, 1_000).unwrap();
+        assert!(c.cert_pem.contains("BEGIN CERTIFICATE") && c.key_pem.contains("PRIVATE KEY"));
+        assert_eq!(c.fp.split(':').count(), 32);
+        assert!(cert_usable(&c, &n, 1_000 + 86_400));
+        assert!(
+            !cert_usable(&c, &["10.0.0.9".to_string()], 1_000),
+            "neue IP: neues Zertifikat"
+        );
+        assert!(!cert_usable(&c, &n, 1_000 + RENEW_AFTER), "zu alt");
+    }
+}

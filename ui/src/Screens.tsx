@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import Icon from './Icon'
 import StickSetup from './StickSetup'
+import Net from './Net'
 import type { Backup } from './Home'
 import { api, REPO, fmtDate, fmtSize, getJson, relTime, strength, type Device, type Info, type Item } from './lib'
 
@@ -23,9 +24,9 @@ export function Meter({ pw }: { pw: string }) {
 type Mode = 'login' | 'create' | 'recover'
 
 export interface DriveInfo { ok: boolean; kind: string; device: string }
-export interface Platform { os: string; arch: string; version?: string }
+export interface Platform { os: string; arch: string; version?: string; lan?: boolean }
 
-export function Auth({ exists, legacy, dir, drive, onDone, onQuit }: { exists: boolean; legacy: boolean; dir: string; drive: DriveInfo; onDone: () => void; onQuit: () => void }) {
+export function Auth({ exists, legacy, dir, drive, lan, onDone, onQuit }: { exists: boolean; legacy: boolean; dir: string; drive: DriveInfo; lan?: boolean; onDone: () => void; onQuit: () => void }) {
   const [stick, setStick] = useState(false)
   const [mode, setMode] = useState<Mode>(exists ? 'login' : 'create')
   const [pw, setPw] = useState(''); const [pw2, setPw2] = useState(''); const [rk, setRk] = useState('')
@@ -90,11 +91,11 @@ export function Auth({ exists, legacy, dir, drive, onDone, onQuit }: { exists: b
         {exists && <button type="button" className="link" onClick={() => { setMode(mode === 'recover' ? 'login' : 'recover'); setErr('') }}>
           {mode === 'recover' ? 'Zurück zur Anmeldung' : 'Passwort vergessen? Recovery-Key nutzen'}</button>}
         <div className="foot"><Icon n="shield" s={14} /> XChaCha20-Poly1305 · Argon2id · quantenresistent</div>
-        <div className="foot path" title={dir}>Tresor: {dir}</div>
-        <div className="row" style={{ justifyContent: 'center' }}>
+        {!lan && <div className="foot path" title={dir}>Tresor: {dir}</div>}
+        {!lan && <div className="row" style={{ justifyContent: 'center' }}>
           <button type="button" className="link" onClick={() => setStick(true)}>USB-Stick einrichten</button>
           <button type="button" className="link" onClick={onQuit}>Beenden</button>
-        </div>
+        </div>}
       </form>
     </div>
   )
@@ -151,12 +152,12 @@ export function Settings({ prefs, setPrefs, say, dir, drive, platform, device, r
         <dl>
           <dt>Verfahren</dt><dd>{info?.cipher ?? '…'}</dd>
           <dt>Schlüsselableitung</dt><dd>{info?.kdf ?? '…'}</dd>
-          <dt>Tresor-Ordner</dt><dd className="mono" style={{ wordBreak: 'break-all' }}>{dir}</dd>
+          {!platform.lan && <><dt>Tresor-Ordner</dt><dd className="mono" style={{ wordBreak: 'break-all' }}>{dir}</dd></>}
           <dt>Laufwerk</dt><dd>{drive.kind}{drive.device ? ` (${drive.device})` : ''}</dd>
           <dt>Einträge</dt><dd>{info?.items ?? '…'}</dd>
           <dt>Dateien</dt><dd>{info ? `${fmtSize(info.orig)} → ${fmtSize(info.stored)} auf dem Stick${saved ? ` (−${saved} %)` : ''}` : '…'}</dd>
         </dl>
-        <p className="mut small">Quantenresistent: Es kommen nur symmetrische 256-Bit-Verfahren zum Einsatz. Ein Quantenrechner (Grover) halbiert deren Sicherheit nur auf 128 Bit, RSA/ECC gibt es hier nicht. Der Datenverkehr läuft ausschließlich über 127.0.0.1 und verlässt dieses Gerät nie.</p>
+        <p className="mut small">Quantenresistent: Es kommen nur symmetrische 256-Bit-Verfahren zum Einsatz. Ein Quantenrechner (Grover) halbiert deren Sicherheit nur auf 128 Bit, RSA/ECC gibt es hier nicht. Der Datenverkehr läuft nur über 127.0.0.1 und verlässt dieses Gerät nicht. Nur wenn du unten den Zugriff im Netzwerk einschaltest, ist der Tresor zusätzlich per HTTPS im lokalen Netz erreichbar.</p>
       </section>
       <section className="card">
         <h3><Icon n="globe" s={16} /> Geräte &amp; Plattformen</h3>
@@ -164,8 +165,9 @@ export function Settings({ prefs, setPrefs, say, dir, drive, platform, device, r
           <dt>Dieses Gerät</dt><dd>{device.label}{device.mobile ? ' (Mobilgerät)' : ''}</dd>
           <dt>Programm läuft auf</dt><dd>{platform.os} · {platform.arch}</dd>
         </dl>
-        <p className="mut small">Auf dem Stick liegen Programme für <b>Windows</b> (<code>usbvault.exe</code>) und <b>Linux</b> (<code>usbvault-linux.com</code>). <b>macOS</b> ist noch nicht gebaut. Auf <b>Android</b> und <b>iOS</b> kann ein Programm nicht von einem Stick starten, dort lässt sich der Tresor nur über Bitwarden-Export/-Import mitnehmen. Die Oberfläche passt Wortwahl, Tastenkürzel und Bedienung an das jeweilige Gerät an ({device.mod}-Taste, {device.files}).</p>
+        <p className="mut small">Auf dem Stick liegen Programme für <b>Windows</b> (<code>usbvault.exe</code>) und <b>Linux</b> (<code>usbvault-linux.com</code>). <b>macOS</b> ist noch nicht gebaut. Auf <b>Android</b> und <b>iOS</b> kann ein Programm nicht von einem Stick starten, dort erreichst du den Tresor im selben WLAN über den Rechner (Zugriff im Netzwerk, siehe unten) oder nimmst ihn über Bitwarden-Export/-Import mit. Die Oberfläche passt Wortwahl, Tastenkürzel und Bedienung an das jeweilige Gerät an ({device.mod}-Taste, {device.files}).</p>
       </section>
+      {!platform.lan && <Net say={say} />}
       <section className="card">
         <h3><Icon n="link" s={16} /> Über USB Vault</h3>
         <dl>

@@ -10,6 +10,7 @@ Ein verschlüsselter, tragbarer Tresor für Passwörter, 2FA-Codes, Notizen und 
 - [Was kann das Tool?](#was-kann-das-tool)
 - [Daten übernehmen (Import)](#daten-übernehmen-import)
 - [Authenticator (2FA)](#authenticator-2fa)
+- [Im Netzwerk nutzen (Handy, Tablet, andere PCs)](#im-netzwerk-nutzen-handy-tablet-andere-pcs)
 - [Bitwarden verbinden](#bitwarden-verbinden)
 - [Sicherheit](#sicherheit)
 - [Grenzen](#grenzen)
@@ -41,6 +42,7 @@ Der Tresor liegt im Ordner `vault/` neben dem Programm. Kopierst du den ganzen O
 | **Recovery** | Recovery-Key erneuern, Master-Passwort ändern. Alte Schlüssel werden auch in bestehenden Sicherungen auf dem Stick ungültig |
 | **Authenticator** | Live-2FA-Codes (TOTP, Steam Guard), Hinzufügen per QR-Bild, von Hand oder per Import |
 | **Import / Export** | Siehe unten. Export als Bitwarden-JSON, Authenticator-JSON oder `otpauth://`-Liste |
+| **Netzwerk** | Optional: Tresor per HTTPS im WLAN/LAN von Handy, Tablet und anderen PCs öffnen (QR-Code, Zertifikats-Fingerabdruck, Brute-Force-Bremse) |
 | **Geräte** | Erkennt Windows, Linux, macOS, Android und iOS und passt Hinweise und Tastenkürzel an |
 | **Anleitung** | Eingebaute Anleitung (linke Leiste → „Anleitung“) mit Themen und Export-Schritten für jede unterstützte App |
 | **Oberfläche** | Hell/Dunkel, Handy-Layout, Auto-Sperre bei Inaktivität mit Countdown |
@@ -81,6 +83,26 @@ Konten hinzufügen:
 
 Nicht unterstützt: HOTP (zählerbasiert) und verschlüsselte Exporte von Aegis und 2FAS. Exportiere dort unverschlüsselt und lösche die Datei danach.
 
+## Im Netzwerk nutzen (Handy, Tablet, andere PCs)
+
+Standardmäßig ist der Tresor nur an dem Rechner erreichbar, an dem der Stick steckt. Willst du ihn auch von Handy, Tablet oder anderen Computern im selben WLAN/LAN öffnen, schaltest du das in **Einstellungen → Zugriff im Netzwerk** ein:
+
+1. **Im Netzwerk freigeben** klicken (Tresor muss entsperrt sein). Du siehst die Adressen (`https://192.168.x.x:47832`) und einen QR-Code.
+2. Auf dem anderen Gerät die Adresse im Browser öffnen oder den QR-Code scannen.
+3. Der Browser warnt beim ersten Mal vor dem Zertifikat, weil es nur für deinen Tresor erzeugt wurde (selbstsigniert, SHA-256-Fingerabdruck steht in den Einstellungen). Vergleiche den Fingerabdruck und bestätige die Ausnahme.
+4. Mit dem Master-Passwort anmelden. Mehrere Geräte können gleichzeitig angemeldet sein.
+
+Was dabei gilt:
+
+- **HTTPS ist Pflicht.** Passwörter laufen nie im Klartext durchs Netz, und Browser stellen 2FA-Codes (Web Crypto) und die Zwischenablage nur über HTTPS bereit. Das Zertifikat liegt verschlüsselt im Tresor (`vault/tls.enc`) und bleibt damit bei jedem Start gleich.
+- **Standardmäßig aus.** Nach jedem Start schaltest du es neu ein, oder du setzt den Haken „Nach dem Entsperren automatisch einschalten“.
+- **Nur private Netze.** Clients außerhalb von `10.x`, `172.16–31.x`, `192.168.x`, Link-Local und ULA werden abgewiesen. Der Host-Header wird geprüft (Schutz vor DNS-Rebinding).
+- **Weniger Rechte als am Gerät.** Über das Netzwerk gibt es kein Beenden, kein Stick-Einrichten, keine Bitwarden-Anbindung und keine Netzwerk-Einstellungen. Einen neuen Tresor legst du nur am Gerät an.
+- **Brute-Force-Bremse.** Nach 5 Fehlversuchen steigt die Wartezeit (2, 4, 8 … höchstens 64 Sekunden), getrennt für Gerät und Netzwerk. Ein Angreifer im WLAN kann dich also nicht aussperren.
+- **Firewall.** Erreichen andere Geräte die Adresse nicht, blockiert meist die Firewall den Port 47832. Windows fragt beim ersten Mal („Zugriff zulassen“, nur private Netzwerke). Unter Fedora: `sudo firewall-cmd --add-port=47832/tcp`.
+- **Nicht in öffentlichen WLANs** (Café, Hotel, Bahn) einschalten: Jeder dort sieht die Anmeldeseite und kann Passwörter raten.
+- „Sperren“ sperrt den Tresor für alle Geräte. „Beenden“ oder das Abziehen des Sticks beendet den Zugang.
+
 ## Bitwarden verbinden
 
 Zusätzlich zum Datei-Import kannst du direkt aus deinem Bitwarden-Konto übernehmen. Dafür braucht das Tool das offizielle **Bitwarden-CLI** (`bw`). Es liegt nicht im Repo (eigene Lizenz). Lade die passende Datei von [github.com/bitwarden/clients/releases](https://github.com/bitwarden/clients/releases) (Release `cli-v…`) und lege sie als `usbvault/tools/bw` (Windows: `bw.exe`) neben das Programm.
@@ -91,7 +113,7 @@ In der Oberfläche unter **Import & Export → Bitwarden** meldest du dich auf e
 
 - **Verschlüsselung:** Das Master-Passwort wird mit **Argon2id** (128 MiB, 3 Durchgänge, 2 Spuren) zu einem Schlüssel verarbeitet, der einen zufälligen 256-Bit-Tresorschlüssel entpackt. Einträge und Dateien werden mit **XChaCha20-Poly1305** verschlüsselt (mit Zusatzdaten, die Einträge an ihre Rolle binden) und vorher komprimiert. Der Recovery-Key entpackt denselben Tresorschlüssel.
 - **Quantenresistent:** Es kommen nur symmetrische 256-Bit-Verfahren zum Einsatz. Ein Quantenrechner (Grover) halbiert deren Stärke auf 128 Bit, RSA oder elliptische Kurven gibt es hier nicht.
-- **Nur lokal:** Das Programm lauscht auf `127.0.0.1` (Port 47831, sonst ein freier Port). Es sendet nichts ins Internet. Ausnahme: Bitwarden-Anbindung, die du selbst startest (dann spricht das `bw`-CLI mit Bitwarden).
+- **Standardmäßig nur lokal:** Das Programm lauscht auf `127.0.0.1` (Port 47831, sonst ein freier Port). Es sendet nichts ins Internet. Ausnahmen, die du selbst einschaltest: die Bitwarden-Anbindung (dann spricht das `bw`-CLI mit Bitwarden) und der [Zugriff im Netzwerk](#im-netzwerk-nutzen-handy-tablet-andere-pcs) (HTTPS, nur private Netze).
 - **Schutz gegen fremde Zugriffe:** Prüfung von Host und Origin und ein Pflicht-Header bei Schreibzugriffen (CSRF), Cookie `HttpOnly` und `SameSite=Strict`, Größenlimits, nur ein Programmexemplar pro Tresor. Auf Linux wird zusätzlich geprüft, dass nur dein eigener Benutzer die Verbindung nutzen kann.
 - **Nur auf USB-Sticks:** Die Laufwerkserkennung (Linux, Windows) verweigert das Anlegen eines Tresors auf SSD, HDD, Netzlaufwerk oder RAM-Disk.
 - **Offener Code:** Der Quellcode ist öffentlich und überschaubar (Rust-Server in `src/`, Oberfläche in `ui/`). Prüfe ihn, bevor du ihm deine Passwörter anvertraust.
@@ -103,9 +125,9 @@ Sicherheitslücken bitte **nicht öffentlich** melden, sondern über [GitHub Sec
 Ehrlich vorweg:
 
 - **Kein Browser-Autofill und keine Erweiterung.** Passwörter kopierst du aus dem Tresor.
-- **Keine Synchronisation.** Der Tresor existiert einmal, auf dem Stick. Mach Sicherungen (Übersicht → „Jetzt sichern“) und kopiere den Ordner `backups/` zusätzlich auf einen anderen Datenträger. Kopien außerhalb des Sticks lassen sich nicht rückwirkend ungültig machen.
+- **Keine Synchronisation.** (Der Zugriff im Netzwerk zeigt denselben Tresor auf mehreren Geräten, kopiert aber nichts.) Der Tresor existiert einmal, auf dem Stick. Mach Sicherungen (Übersicht → „Jetzt sichern“) und kopiere den Ordner `backups/` zusätzlich auf einen anderen Datenträger. Kopien außerhalb des Sticks lassen sich nicht rückwirkend ungültig machen.
 - **Passkeys** werden gespeichert und exportiert, aber nicht zum Anmelden benutzt.
-- **Android und iOS** können keine Programme von einem Stick starten. Dort lässt sich der Tresor nur über einen Export/Import mitnehmen.
+- **Android und iOS** können keine Programme von einem Stick starten. Dort erreichst du den Tresor im selben WLAN über den Rechner (Zugriff im Netzwerk) oder nimmst ihn über einen Export/Import mit.
 - **macOS:** Der Quellcode ist vorbereitet (siehe `.github/workflows/build.yml`), ein fertiges Programm gibt es noch nicht. Der Workflow ist noch nie gelaufen.
 - Die Programme sind **nicht signiert** (Windows SmartScreen warnt).
 - Das Tool ist neu und **nicht extern auditiert**. Verlass dich nicht allein darauf: halte eine zweite Sicherung wichtiger Zugänge bereit.
@@ -145,6 +167,7 @@ Aufbau:
 src/main.rs      Server, Tresor-Format, Einträge, Sicherungen, API
 src/bw.rs        Anbindung an das Bitwarden-CLI
 src/drive.rs     Erkennung von USB-Sticks (nur dort darf ein Tresor entstehen)
+src/net.rs       Zugriff im Netzwerk: private Adressen, Host-Prüfung, selbstsigniertes Zertifikat
 src/peer.rs      Prüfung, dass die Verbindung vom eigenen Benutzer kommt (Linux)
 src/setup.rs     Stick einrichten (formatieren, Programm kopieren)
 ui/src/          React-Oberfläche, Importer (importers.ts), TOTP (totp.ts), QR (qr.ts)

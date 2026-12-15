@@ -38,7 +38,7 @@ export default function App() {
   useEffect(() => {
     fetch('/api/state').then(r => r.json()).then(s => {
       setExists(s.exists); setLegacy(s.legacy); setDir(s.dir ?? '')
-      setDrive(s.drive ?? { ok: false, kind: 'unbekannt', device: '' }); setPlatform(s.platform ?? { os: '?', arch: '?' })
+      setDrive(s.drive ?? { ok: false, kind: 'unbekannt', device: '' }); setPlatform({ ...(s.platform ?? { os: '?', arch: '?' }), lan: !!s.lan })
       setPhase(s.unlocked ? 'app' : 'auth')
     })
   }, [])
@@ -47,7 +47,7 @@ export default function App() {
   if (phase === 'boot') return null
   if (phase === 'bye') return <div className="auth"><div className="auth-card"><Brand size={44} /><h1>USB Vault beendet</h1><p className="mut">Du kannst dieses Browser-Tab jetzt schließen. Zum Weiterarbeiten starte das Programm erneut.</p></div></div>
   return phase === 'auth'
-    ? <Auth exists={exists} legacy={legacy} dir={dir} drive={drive} onDone={() => setPhase('app')} onQuit={quit} />
+    ? <Auth exists={exists} legacy={legacy} dir={dir} drive={drive} lan={platform.lan} onDone={() => setPhase('app')} onQuit={quit} />
     : <Vault prefs={prefs} setPrefs={setPrefs} dir={dir} drive={drive} platform={platform} onQuit={quit} />
 }
 
@@ -249,17 +249,17 @@ function Vault({ prefs, setPrefs, dir, drive, platform, onQuit }: { prefs: Prefs
           {nav('generator', 'Generator', 'wand')}
           {nav('import', 'Import & Export', 'download')}
           {nav('audit', 'Sicherheitscheck', 'shield')}
-          {nav('stick', 'Stick einrichten', 'upload')}
+          {!platform.lan && nav('stick', 'Stick einrichten', 'upload')}
           {nav('guide', 'Anleitung', 'book')}
           {nav('settings', 'Einstellungen', 'gear')}
           <button className="nav lockbtn" onClick={lock}><Icon n="lock" s={17} /><span>Sperren</span><small title="Automatische Sperre bei Inaktivität">{fmtClock(left)}</small></button>
-          <button className="nav lockbtn" onClick={async () => { await api('POST', '/api/lock').catch(() => {}); onQuit() }}><Icon n="power" s={17} /><span>Beenden</span></button>
+          {!platform.lan && <button className="nav lockbtn" onClick={async () => { await api('POST', '/api/lock').catch(() => {}); onQuit() }}><Icon n="power" s={17} /><span>Beenden</span></button>}
         </div>
       </nav>
 
       {view === 'home' && <Home items={items} drive={drive} platform={platform} go={v => go(v)} create={create} open={id => { go('all'); trySel(id) }} say={say} />}
       {view === 'audit' && <Audit items={active} open={id => { go('all'); trySel(id) }} />}
-      {view === 'import' && <Import items={active} reload={load} say={say} openAudit={() => go('audit')} openAuth={() => go('auth')} />}
+      {view === 'import' && <Import items={active} reload={load} say={say} openAudit={() => go('audit')} openAuth={() => go('auth')} lan={platform.lan} />}
       {view === 'guide' && <Guide go={v => go(v)} />}
       {view === 'generator' && <Generator copy={copy} />}
       {view === 'auth' && <Authenticator items={items} reload={load} say={say} copy={copy} open={id => { go('all'); trySel(id) }} />}

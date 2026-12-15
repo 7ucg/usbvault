@@ -7,7 +7,7 @@ import { SourcePicker } from './Guide'
 
 interface Loaded { file: string; source: string; items: Imp[]; warnings: string[] }
 
-export default function Import({ items, reload, say, openAudit, openAuth }: { items: Item[]; reload: () => Promise<void>; say: (m: string) => void; openAudit: () => void; openAuth: () => void }) {
+export default function Import({ items, reload, say, openAudit, openAuth, lan }: { items: Item[]; reload: () => Promise<void>; say: (m: string) => void; openAudit: () => void; openAuth: () => void; lan?: boolean }) {
   const [loaded, setLoaded] = useState<Loaded[]>([])
   const [skipDup, setSkipDup] = useState(true)
   const [useTags, setUseTags] = useState(true)
@@ -83,7 +83,7 @@ export default function Import({ items, reload, say, openAudit, openAuth }: { it
         <p className="mut small">Die Datei wird nur hier im Browser gelesen und direkt verschlüsselt im Tresor gespeichert. Sie wird nirgendwohin gesendet.</p>
       </section>
       <SourcePicker go={v => { if (v === 'auth') openAuth() }} />
-      <BwConnect add={l => { setLoaded(x => [...x, l]); setDone(null) }} say={say} items={items} reload={reload} />
+      {!lan && <BwConnect add={l => { setLoaded(x => [...x, l]); setDone(null) }} say={say} items={items} reload={reload} />}
 
       {loaded.map((l, i) => (
         <section className="card" key={i}>

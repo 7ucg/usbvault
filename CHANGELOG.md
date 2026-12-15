@@ -6,6 +6,7 @@ Anleitung und Überblick: [README](README.md) · Quellcode: [github.com/7ucg/usb
 ## [Unveröffentlicht]
 
 ### Neu
+- **Zugriff im Netzwerk** (optional, Einstellungen): Der Tresor lässt sich per HTTPS im WLAN/LAN von Handy, Tablet und anderen Rechnern öffnen. Selbstsigniertes Zertifikat (verschlüsselt im Tresor gespeichert, Fingerabdruck und QR-Code in der Oberfläche), nur Clients aus privaten Netzen, Host-Prüfung gegen DNS-Rebinding, mehrere Sitzungen gleichzeitig, Brute-Force-Bremse (getrennt für Gerät und Netzwerk). Kein Beenden, Stick-Einrichten, Bitwarden oder Tresor-Anlegen über das Netzwerk. Standardmäßig aus.
 - **Anleitung** in der App (linke Leiste, Schnellsuche): erklärt Erste Schritte, Import, Authenticator, Einträge, Sicherheitscheck, Sicherungen, Bitwarden, andere Geräte und Datenschutz.
 - **Import-Anleitungen:** Unter „Import & Export“ und in der Anleitung wählst du deine alte App und bekommst die Export-Schritte (Bitwarden, LastPass, 1Password, KeePass, Proton Pass, Dashlane, Google/Chrome/Edge, Firefox, Apple Passwörter, Google Authenticator, Aegis, 2FAS, Bitwarden Authenticator, Raivo, Microsoft Authenticator/Authy, WireGuard/OpenVPN, Passkeys).
 - Import erkennt **Apple Passwörter** (CSV) als eigene Quelle.

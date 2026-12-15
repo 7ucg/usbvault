@@ -7,6 +7,7 @@
 //   Recovery-Key (zufällig, 32 Byte) entschlüsselt denselben Vault-Key → Passwort ändern/vergessen ohne Datenverlust.
 mod bw;
 mod drive;
+mod net;
 mod peer;
 mod setup;
 
@@ -17,13 +18,20 @@ use chacha20poly1305::{
 };
 use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 use serde::{Deserialize, Serialize};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
 use std::{
     fs,
     io::{Cursor, Read, Write},
     path::PathBuf,
     process::Command,
 };
-use tiny_http::{Header, Method, Request, Response, Server};
+use tiny_http::{
+    ConfigListenAddr, Header, Method, Request, Response, Server, ServerConfig, SslConfig,
+};
 
 type Resp = Response<Cursor<Vec<u8>>>;
 type Key = [u8; 32];
@@ -119,7 +127,7 @@ struct Header2 {
 struct St {
     dir: PathBuf,
     key: Option<Key>,
-    token: String,
+    tokens: Vec<String>, // gültige Sitzungen (Gerät und Netzwerk getrennt, höchstens 8)
     items: Vec<Item>,
     port: u16,
     quit: bool,
@@ -132,6 +140,27 @@ struct St {
     bw_pw: Option<bw::PwSession>, // laufende Anmeldung per E-Mail+Passwort (ein bw-Prozess, wartet ggf. auf einen Code)
     bw_pw_done: Option<(bool, String)>, // Ergebnis der letzten Passwort-Anmeldung
     bw_remember: bool, // Anmeldezustand von bw verschlüsselt im Tresor merken (Datei bw-state.enc)
+    lan: Option<Lan>, // HTTPS-Zugang im lokalen Netzwerk (nur auf Wunsch, nur bei entsperrtem Tresor eingeschaltet)
+    lan_tx: Option<mpsc::Sender<Job>>,
+    fails: [(u32, u64); 2], // Fehlversuche und Sperre bis (Unix-Zeit); 0 = dieses Gerät, 1 = Netzwerk
+}
+
+/// Laufender Netzwerk-Zugang.
+struct Lan {
+    server: Arc<Server>,
+    port: u16,
+    fp: String,
+}
+
+/// Eine Anfrage auf dem Weg zur Hauptschleife (lan = kam über das Netzwerk; body = schon gelesener kleiner Inhalt).
+struct Job {
+    rq: Request,
+    lan: bool,
+    body: Option<Vec<u8>>,
+}
+
+thread_local! {
+    static PREBODY: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
 }
 
 fn rand_bytes<const N: usize>() -> [u8; N] {
@@ -617,6 +646,9 @@ fn cookie_token(rq: &Request, port: u16) -> Option<String> {
 }
 
 fn body(rq: &mut Request) -> Vec<u8> {
+    if let Some(b) = PREBODY.with(|p| p.borrow_mut().take()) {
+        return b; // Netzwerk-Anfrage: kleiner Inhalt wurde schon außerhalb der Hauptschleife gelesen
+    }
     let mut b = Vec::new();
     let _ = rq.as_reader().read_to_end(&mut b); // Länge wurde in handle() begrenzt
     b
@@ -646,26 +678,202 @@ struct Pair {
     b: String,
 }
 
-fn handle(st: &mut St, rq: &mut Request) -> Resp {
-    // Mehrbenutzer-Rechner: Loopback-Ports sind für alle Benutzer offen, daher nur Verbindungen desselben Benutzers
-    if rq
-        .remote_addr()
-        .is_some_and(|a| peer::is_other_user(st.port, a.port()))
-    {
-        return text(403, "anderer Benutzer");
+/// Sekunden bis zum nächsten erlaubten Anmeldeversuch (nach 5 Fehlversuchen immer länger, getrennt für Gerät und Netzwerk).
+fn throttled(st: &St, who: usize) -> Option<u64> {
+    let n = now();
+    (st.fails[who].1 > n).then(|| st.fails[who].1 - n)
+}
+
+fn failed(st: &mut St, who: usize) {
+    let f = &mut st.fails[who];
+    f.0 += 1;
+    if f.0 >= 5 {
+        f.1 = now() + (1u64 << (f.0 - 4).min(6)); // 2, 4, 8 … höchstens 64 Sekunden
     }
-    // Schutz gegen DNS-Rebinding: nur echte Loopback-Hosts
+}
+
+const LAN_PORT: u16 = 47832;
+
+fn lan_auto_flag(st: &St) -> bool {
+    fs::read(st.dir.join("net.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .is_some_and(|v| v["auto"] == true)
+}
+
+/// Beim Entsperren am Gerät den Netzwerk-Zugang einschalten, wenn der Nutzer das so eingestellt hat.
+fn lan_auto(st: &mut St) {
+    if st.lan.is_none() && lan_auto_flag(st) {
+        if let Err(e) = lan_enable(st) {
+            log(&format!("Netzwerk-Zugang nicht gestartet: {e}"));
+        }
+    }
+}
+
+fn lan_info(st: &St) -> serde_json::Value {
+    let urls: Vec<String> = st.lan.as_ref().map_or(vec![], |l| {
+        let mut v: Vec<String> = net::local_ips()
+            .iter()
+            .map(|a| format!("https://{a}:{}", l.port))
+            .collect();
+        if let Some(h) = net::hostname() {
+            v.push(format!("https://{h}:{}", l.port));
+        }
+        v
+    });
+    serde_json::json!({
+        "on": st.lan.is_some(), "port": st.lan.as_ref().map(|l| l.port), "urls": urls,
+        "fp": st.lan.as_ref().map(|l| l.fp.clone()), "auto": lan_auto_flag(st),
+        "ips": net::local_ips().len(), "port_wanted": LAN_PORT,
+    })
+}
+
+fn lan_disable(st: &mut St) {
+    if let Some(l) = st.lan.take() {
+        l.server.unblock();
+    }
+}
+
+fn lan_enable(st: &mut St) -> Result<(), String> {
+    if st.lan.is_some() {
+        return Ok(());
+    }
+    let key = st.key.ok_or("Tresor ist gesperrt")?;
+    let tx = st.lan_tx.clone().ok_or("nicht verfügbar")?;
+    let names = net::local_names();
+    if net::local_ips().is_empty() {
+        return Err("Kein privates Netzwerk gefunden (WLAN oder Kabel verbinden).".into());
+    }
+    let file = st.dir.join("tls.enc");
+    let t = now();
+    let cert = match fs::read(&file)
+        .ok()
+        .and_then(|raw| open(&key, "tls", &raw))
+        .and_then(|p| serde_json::from_slice::<net::Cert>(&p).ok())
+        .filter(|c| net::cert_usable(c, &names, t))
+    {
+        Some(c) => c,
+        None => {
+            let c = net::make_cert(&names, t)?;
+            let sealed = seal(
+                &key,
+                "tls",
+                &serde_json::to_vec(&c).map_err(|e| e.to_string())?,
+            );
+            atomic_write(&file, &sealed).map_err(|e| e.to_string())?;
+            c
+        }
+    };
+    let cfg = |port: u16| -> Result<ServerConfig, String> {
+        Ok(ServerConfig {
+            addr: ConfigListenAddr::from_socket_addrs(("0.0.0.0", port))
+                .map_err(|e| e.to_string())?,
+            ssl: Some(SslConfig {
+                certificate: cert.cert_pem.clone().into_bytes(),
+                private_key: cert.key_pem.clone().into_bytes(),
+            }),
+        })
+    };
+    let server = Server::new(cfg(LAN_PORT)?)
+        .or_else(|_| Server::new(cfg(0)?)) // Port belegt: freien nehmen
+        .map_err(|e| e.to_string())?;
+    let port = server.server_addr().to_ip().ok_or("Adresse")?.port();
+    let server = Arc::new(server);
+    let s2 = server.clone();
+    std::thread::spawn(move || lan_listener(s2, tx));
+    log(&format!(
+        "Netzwerk-Zugang an: https://…:{port}/ (nur private Netze)"
+    ));
+    st.lan = Some(Lan {
+        server,
+        port,
+        fp: cert.fp,
+    });
+    Ok(())
+}
+
+static PENDING: AtomicUsize = AtomicUsize::new(0);
+
+/// Nimmt Netzwerk-Anfragen an. Kleine Inhalte werden hier gelesen, damit ein stockender Client die Hauptschleife nicht blockiert.
+fn lan_listener(server: Arc<Server>, tx: mpsc::Sender<Job>) {
+    for rq in server.incoming_requests() {
+        if PENDING.load(Ordering::Relaxed) >= 64 {
+            let _ = rq.respond(text(503, "ausgelastet"));
+            continue;
+        }
+        PENDING.fetch_add(1, Ordering::Relaxed);
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let mut rq = rq;
+            let chunked = rq
+                .headers()
+                .iter()
+                .any(|h| h.field.equiv("Transfer-Encoding"));
+            let small = !chunked && rq.body_length().is_some_and(|n| n <= MAX_SMALL);
+            let body = (*rq.method() != Method::Get && small).then(|| {
+                let mut b = Vec::new();
+                let _ = rq
+                    .as_reader()
+                    .take(MAX_SMALL as u64 + 1)
+                    .read_to_end(&mut b);
+                b
+            });
+            PENDING.fetch_sub(1, Ordering::Relaxed);
+            let _ = tx.send(Job {
+                rq,
+                lan: true,
+                body,
+            });
+        });
+    }
+}
+
+fn handle(st: &mut St, rq: &mut Request, lan: bool) -> Resp {
+    // lp: Port dieser Verbindung (Gerät: fester Port, Netzwerk: HTTPS-Port)
+    let lp = if lan {
+        st.lan.as_ref().map_or(0, |l| l.port)
+    } else {
+        st.port
+    };
     let host = header_val(rq, "Host");
-    if host != format!("127.0.0.1:{}", st.port) && host != format!("localhost:{}", st.port) {
-        return text(403, "host");
+    if lan {
+        // Netzwerk: nur Clients aus privaten Netzen und nur bekannte Host-Namen
+        if !rq.remote_addr().is_some_and(|a| net::is_private(a.ip())) {
+            return text(403, "netz");
+        }
+        if lp == 0 || !net::host_ok(&host, lp) {
+            return text(403, "host");
+        }
+    } else {
+        // Mehrbenutzer-Rechner: Loopback-Ports sind für alle Benutzer offen, daher nur Verbindungen desselben Benutzers
+        if rq
+            .remote_addr()
+            .is_some_and(|a| peer::is_other_user(st.port, a.port()))
+        {
+            return text(403, "anderer Benutzer");
+        }
+        // Schutz gegen DNS-Rebinding: nur echte Loopback-Hosts
+        if host != format!("127.0.0.1:{lp}") && host != format!("localhost:{lp}") {
+            return text(403, "host");
+        }
     }
     let method = rq.method().clone();
     let url = rq.url().split('?').next().unwrap_or("").to_string();
     let parts: Vec<&str> = url.trim_matches('/').split('/').collect();
+    // Über das Netzwerk nie: Beenden, Stick formatieren, Bitwarden-CLI, Netzwerk-Einstellungen
+    if lan
+        && matches!(
+            parts.as_slice(),
+            ["api", "quit"] | ["api", "setup", ..] | ["api", "bw", ..] | ["api", "lan", ..]
+        )
+    {
+        return text(403, "nur am Gerät");
+    }
 
     if method != Method::Get {
         // CSRF: Browser senden bei Schreibzugriffen immer Origin; nur unsere eigene Seite ist erlaubt
-        if header_val(rq, "Origin") != format!("http://{host}") {
+        let scheme = if lan { "https" } else { "http" };
+        if header_val(rq, "Origin") != format!("{scheme}://{host}") {
             return text(403, "origin");
         }
         // Eigener Header: Fremdseiten müssten dafür eine CORS-Vorabprüfung bestehen, die der Server nie freigibt
@@ -688,17 +896,19 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
     }
 
     let session = |st: &St, rq: &Request| {
-        st.key.is_some() && cookie_token(rq, st.port).as_deref() == Some(st.token.as_str())
+        st.key.is_some() && cookie_token(rq, lp).is_some_and(|t| st.tokens.contains(&t))
     };
     let start_session = |st: &mut St, mut r: Resp| {
-        st.token = rand_hex(16);
+        let t = rand_hex(16);
+        if st.tokens.len() >= 8 {
+            st.tokens.remove(0);
+        }
+        st.tokens.push(t.clone());
+        let secure = if lan { "; Secure" } else { "" };
         r.add_header(
             Header::from_bytes(
                 "Set-Cookie",
-                format!(
-                    "t{}={}; HttpOnly; SameSite=Strict; Path=/",
-                    st.port, st.token
-                ),
+                format!("t{lp}={t}; HttpOnly; SameSite=Strict; Path=/{secure}"),
             )
             .unwrap(),
         );
@@ -718,23 +928,35 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                 "exists": hdr_name(&st.dir).exists(),
                 "legacy": st.dir.join("salt").exists() && !hdr_name(&st.dir).exists(),
                 "unlocked": session(st, rq),
-                "dir": st.dir.display().to_string(),
-                "port": st.port,
+                "dir": if lan { String::new() } else { st.dir.display().to_string() },
+                "lan": lan,
+                "port": lp,
                 "drive": st.drive,
                 "platform": { "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "version": env!("CARGO_PKG_VERSION") },
             }));
         }
         (Method::Post, ["api", "unlock"]) => {
             let pw = String::from_utf8_lossy(&body(rq)).to_string();
+            let who = usize::from(lan);
+            if let Some(w) = throttled(st, who) {
+                return text(
+                    429,
+                    &format!("Zu viele Versuche. Bitte {w} Sekunden warten."),
+                );
+            }
             if st.dir.join("salt").exists() && !hdr_name(&st.dir).exists() {
                 return text(409, "Alter Tresor (v1) – bitte Ordner vault/ umbenennen");
             }
             let rec = if hdr_name(&st.dir).exists() {
                 if !st.unlock(&pw) {
+                    failed(st, who);
                     return text(403, "falsches Passwort");
                 }
                 None
             } else {
+                if lan {
+                    return text(403, "Einen Tresor kann man nur am Gerät selbst anlegen.");
+                }
                 if pw.chars().count() < 8 {
                     return text(400, "Passwort zu kurz (min. 8 Zeichen)");
                 }
@@ -749,14 +971,30 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                 };
                 Some(rk)
             };
+            st.fails[who] = (0, 0);
+            if !lan {
+                lan_auto(st);
+            }
             return start_session(st, json(&serde_json::json!({ "recovery": rec })));
         }
         (Method::Post, ["api", "recover"]) => {
             let Ok(p) = serde_json::from_slice::<Pair>(&body(rq)) else {
                 return text(400, "json");
             };
+            let who = usize::from(lan);
+            if let Some(w) = throttled(st, who) {
+                return text(
+                    429,
+                    &format!("Zu viele Versuche. Bitte {w} Sekunden warten."),
+                );
+            }
             if !st.recover(&p.a, &p.b) {
+                failed(st, who);
                 return text(403, "Recovery-Key ungültig");
+            }
+            st.fails[who] = (0, 0);
+            if !lan {
+                lan_auto(st);
             }
             return start_session(st, text(200, "ok"));
         }
@@ -1173,8 +1411,31 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
             bw_state_save(st); // Anmeldezustand (Tokens) vor dem Sperren verschlüsselt ablegen
             st.key = None;
             st.items.clear();
-            st.token.clear();
+            st.tokens.clear();
             text(200, "ok")
+        }
+        (Method::Get, ["api", "lan"]) => json(&lan_info(st)),
+        (Method::Post, ["api", "lan", "enable"]) => match lan_enable(st) {
+            Ok(()) => json(&lan_info(st)),
+            Err(e) => text(500, &e),
+        },
+        (Method::Post, ["api", "lan", "disable"]) => {
+            lan_disable(st);
+            json(&lan_info(st))
+        }
+        (Method::Post, ["api", "lan", "auto"]) => {
+            let Ok(p) = serde_json::from_slice::<Pair>(&body(rq)) else {
+                return text(400, "json");
+            };
+            let _ = fs::write(
+                st.dir.join("net.json"),
+                if p.a == "1" {
+                    "{\"auto\":true}"
+                } else {
+                    "{\"auto\":false}"
+                },
+            );
+            json(&lan_info(st))
         }
         (Method::Post, ["api", "passwd"]) => {
             let Ok(p) = serde_json::from_slice::<Pair>(&body(rq)) else {
@@ -1560,7 +1821,7 @@ fn serve() {
     let mut st = St {
         dir,
         key: None,
-        token: String::new(),
+        tokens: vec![],
         items: vec![],
         port,
         quit: false,
@@ -1573,14 +1834,43 @@ fn serve() {
         bw_pw: None,
         bw_pw_done: None,
         bw_remember,
+        lan: None,
+        lan_tx: None,
+        fails: [(0, 0); 2],
     };
-    for mut rq in server.incoming_requests() {
-        let r = handle(&mut st, &mut rq);
-        let _ = rq.respond(r);
+    let (tx, rx) = mpsc::channel::<Job>();
+    st.lan_tx = Some(tx.clone());
+    std::thread::spawn(move || {
+        for rq in server.incoming_requests() {
+            if tx
+                .send(Job {
+                    rq,
+                    lan: false,
+                    body: None,
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    for Job { mut rq, lan, body } in rx {
+        PREBODY.with(|p| *p.borrow_mut() = body);
+        let r = handle(&mut st, &mut rq, lan);
+        PREBODY.with(|p| *p.borrow_mut() = None);
+        if lan {
+            // Antwort in eigenem Thread: ein langsamer Empfänger darf die Hauptschleife nicht aufhalten
+            std::thread::spawn(move || {
+                let _ = rq.respond(r);
+            });
+        } else {
+            let _ = rq.respond(r);
+        }
         if st.quit {
             break;
         }
     }
+    lan_disable(&mut st);
     bw_relock(&mut st);
     if let Some(mut p) = st.bw_pw.take() {
         p.kill();
@@ -1614,7 +1904,7 @@ mod tests {
         St {
             dir: dir.clone(),
             key: None,
-            token: String::new(),
+            tokens: vec![],
             items: vec![],
             port: 0,
             quit: false,
@@ -1627,6 +1917,9 @@ mod tests {
             bw_pw: None,
             bw_pw_done: None,
             bw_remember: false,
+            lan: None,
+            lan_tx: None,
+            fails: [(0, 0); 2],
         }
     }
     fn tmp() -> PathBuf {
@@ -1641,6 +1934,29 @@ mod tests {
             secret: secret.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn login_throttle_grows_and_is_separate_per_origin() {
+        let mut a = mk(&tmp());
+        for _ in 0..4 {
+            failed(&mut a, 1);
+        }
+        assert!(
+            throttled(&a, 1).is_none(),
+            "bis 4 Fehlversuche keine Sperre"
+        );
+        failed(&mut a, 1);
+        let w = throttled(&a, 1).expect("ab dem 5. Fehlversuch gesperrt");
+        assert!((1..=2).contains(&w));
+        assert!(
+            throttled(&a, 0).is_none(),
+            "Gerät bleibt frei, wenn das Netzwerk geraten wird"
+        );
+        for _ in 0..20 {
+            failed(&mut a, 1);
+        }
+        assert!(throttled(&a, 1).unwrap() <= 64, "Wartezeit ist begrenzt");
     }
 
     #[test]

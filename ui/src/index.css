@@ -267,3 +267,9 @@ kbd { font: inherit; font-size: .82em; padding: 1px 6px; border: 1px solid var(-
 .guide details { border-top: 1px solid var(--line); padding: 10px 0; } .guide details:first-of-type { border-top: 0; }
 .guide summary { display: flex; align-items: center; gap: 8px; color: var(--acc); } .guide summary b { color: var(--fg); }
 .guide details > :not(summary) { margin: 8px 0 0 24px; } .guide ul { padding-left: 18px; display: grid; gap: 4px; }
+
+/* Netzwerk */
+.badge.on { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
+.netlist { display: grid; gap: 8px; } .netrow { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; background: var(--panel2); border: 1px solid var(--line2); border-radius: var(--r2); padding: 8px 12px; } .netrow code { word-break: break-all; }
+.netqrbox { display: flex; align-items: center; gap: 14px; } .netqr { width: 132px; flex: none; background: #fff; padding: 6px; border-radius: 10px; }
+.netqr svg { width: 100%; height: auto; display: block; }
