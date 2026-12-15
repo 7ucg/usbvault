@@ -1,12 +1,12 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import Icon from './Icon'
-import { decodeQr } from './qr'
+import { decodeQr, scanVideo } from './qr'
 import { parseImport, type Imp } from './importers'
 import { b32encode, makeOtpauth } from './totp'
 import { api, parseOtp, totpCode, type Item } from './lib'
 
 interface Props { items: Item[]; reload: () => Promise<void>; say: (m: string) => void; copy: (v: string, what: string) => void; open: (id: string) => void }
-type Tab = 'qr' | 'manual' | 'import'
+type Tab = 'cam' | 'qr' | 'manual' | 'import'
 type Res = { code: string; period: number }
 
 const secretKey = (totp: string) => { const p = parseOtp(totp); return p ? b32encode(p.secret) : null }
@@ -15,7 +15,7 @@ const spaced = (c: string) => (c.length === 6 ? `${c.slice(0, 3)} ${c.slice(3)}`
 /** 2FA-Codes aller Einträge mit Secret, live. Neue Konten per QR-Bild, von Hand oder per Import. */
 export default function Authenticator({ items, reload, say, copy, open }: Props) {
   const [q, setQ] = useState('')
-  const [tab, setTab] = useState<Tab>('qr')
+  const [tab, setTab] = useState<Tab>(() => (matchMedia('(pointer: coarse)').matches && !!navigator.mediaDevices?.getUserMedia ? 'cam' : 'qr')) // Handy/Tablet: gleich die Kamera
   const [codes, setCodes] = useState<Map<string, Res>>(new Map())
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000))
   const [busy, setBusy] = useState(false)
@@ -55,11 +55,13 @@ export default function Authenticator({ items, reload, say, copy, open }: Props)
     return false
   }
 
+  const is2fa = (t: string) => /^(otpauth(-migration)?|steam):\/\//i.test(t.trim())
+
   async function fromImage(blob: Blob) {
     let text: string | null = null
     try { text = await decodeQr(blob) } catch { say('Das Bild konnte nicht gelesen werden.'); return }
     if (!text) { say('Kein QR-Code im Bild gefunden. Nimm den Code groß und ohne Spiegelung auf.'); return }
-    if (!/^(otpauth(-migration)?|steam):\/\//i.test(text.trim())) { say('Dieser QR-Code ist kein 2FA-Code.'); return }
+    if (!is2fa(text)) { say('Dieser QR-Code ist kein 2FA-Code.'); return }
     await addText(text)
   }
 
@@ -79,9 +81,10 @@ export default function Authenticator({ items, reload, say, copy, open }: Props)
 
       <section className="card authadd">
         <h3>Konto hinzufügen</h3>
-        <div className="tabs3" role="tablist">
-          {([['qr', 'QR-Bild'], ['manual', 'Von Hand'], ['import', 'Import']] as const).map(([k, l]) => <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{l}</button>)}
+        <div className="tabs3 tabs4" role="tablist">
+          {([['cam', 'Kamera'], ['qr', 'QR-Bild'], ['manual', 'Von Hand'], ['import', 'Import']] as const).map(([k, l]) => <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{l}</button>)}
         </div>
+        {tab === 'cam' && <CamTab is2fa={is2fa} onText={t => addText(t)} say={say} />}
         {tab === 'qr' && <QrTab busy={busy} onImage={fromImage} />}
         {tab === 'manual' && <Manual busy={busy} add={add} addText={addText} say={say} />}
         {tab === 'import' && <ImportTab busy={busy} addText={addText} />}
@@ -170,6 +173,59 @@ function ImportTab({ busy, addText }: { busy: boolean; addText: (t: string, f?: 
       <label className="wide">Oder Links einfügen (einer pro Zeile)
         <textarea className="mono" rows={3} value={text} onChange={e => setText(e.target.value)} placeholder="otpauth://totp/GitHub:name?secret=…&issuer=GitHub" spellCheck={false} /></label>
       <div className="wide"><button className="btn primary" disabled={busy || !text.trim()} onClick={async () => { if (await addText(text)) setText('') }}>Hinzufügen</button></div>
+    </div>
+  )
+}
+
+/** QR-Code mit der Kamera scannen (Handy: Rückkamera). Läuft nur lokal im Browser; Bilder werden nicht gespeichert oder gesendet. */
+function CamTab({ is2fa, onText, say }: { is2fa: (t: string) => boolean; onText: (t: string) => Promise<boolean>; say: (m: string) => void }) {
+  const video = useRef<HTMLVideoElement>(null), canvas = useRef<HTMLCanvasElement>(null)
+  const stream = useRef<MediaStream | null>(null), timer = useRef(0), busy = useRef(false), seen = useRef(new Set<string>())
+  const [on, setOn] = useState(false), [err, setErr] = useState(''), [added, setAdded] = useState(0)
+
+  const stop = () => { clearInterval(timer.current); stream.current?.getTracks().forEach(t => t.stop()); stream.current = null }
+  useEffect(() => () => stop(), [])
+
+  async function start() {
+    setErr('')
+    if (!navigator.mediaDevices?.getUserMedia) { setErr(window.isSecureContext ? 'Dieser Browser kann die Kamera nicht nutzen. Nimm „QR-Bild“ oder „Von Hand“.' : 'Die Kamera funktioniert nur über HTTPS oder auf diesem Rechner selbst (127.0.0.1). Öffne den Tresor über die https://-Adresse.'); return }
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false })
+      stream.current = s
+      const v = video.current!; v.srcObject = s; await v.play()
+      setOn(true); seen.current.clear()
+      timer.current = window.setInterval(tick, 200)
+    } catch (e) {
+      stop()
+      const n = (e as DOMException).name
+      setErr(n === 'NotAllowedError' ? 'Kamerazugriff abgelehnt. Erlaube ihn in den Browser-Einstellungen der Seite und versuche es erneut.' : n === 'NotFoundError' ? 'Keine Kamera gefunden.' : 'Die Kamera lässt sich nicht starten (belegt von einer anderen App?).')
+    }
+  }
+  function end() { stop(); setOn(false) }
+
+  async function tick() {
+    if (busy.current || !video.current || !canvas.current) return
+    const t = scanVideo(video.current, canvas.current)
+    if (!t || seen.current.has(t)) return
+    seen.current.add(t)
+    if (!is2fa(t)) { say('Das ist kein 2FA-QR-Code.'); return }
+    busy.current = true
+    try { if (await onText(t)) setAdded(n => n + 1) } finally { busy.current = false }
+  }
+
+  return (
+    <div className="camtab">
+      <div className={`camview ${on ? 'on' : ''}`}>
+        <video ref={video} playsInline muted aria-label="Kamerabild" />
+        {on && <i className="camframe" aria-hidden="true" />}
+        {!on && <div className="camidle"><Icon n="passkey" s={26} /><span className="mut small">Halte den QR-Code des Dienstes (oder Google Authenticator „Konten übertragen“) in das Bild.</span></div>}
+      </div>
+      <canvas ref={canvas} hidden />
+      {err && <p className="warn-t small" role="alert"><Icon n="warn" s={14} /> {err}</p>}
+      {on && <p className="small mut" style={{ margin: 0 }}>{added ? `${added} Code${added > 1 ? 's' : ''} hinzugefügt. ` : ''}Bei mehreren Codes (Google-Export) den nächsten einfach vorhalten.</p>}
+      <div className="actions">
+        {on ? <button className="btn" onClick={end}>Kamera beenden</button> : <button className="btn primary" onClick={start}><Icon n="passkey" s={16} /> Kamera starten</button>}
+      </div>
     </div>
   )
 }

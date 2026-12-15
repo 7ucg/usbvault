@@ -77,6 +77,7 @@ Der Bereich **Authenticator** zeigt die aktuellen Codes aller Einträge, die ein
 
 Konten hinzufügen:
 
+- **Kamera:** „Kamera starten“ und den QR-Code vor die Kamera halten (am Handy die Rückkamera). Mehrere Codes nacheinander gehen auch, etwa der Google-Authenticator-Export. Die Kamera braucht HTTPS oder den Rechner selbst (`127.0.0.1`); über den [Netzwerk-Zugriff](#im-netzwerk-nutzen-handy-tablet-andere-pcs) funktioniert sie daher auf dem Handy. Es werden keine Bilder gespeichert oder gesendet.
 - **QR-Bild** (in der App mit Schritt-für-Schritt-Anleitung je Authenticator-App): Bilddatei wählen, hineinziehen oder mit `Strg+V` einen Screenshot einfügen. Der QR-Code wird lokal im Browser gelesen. Auch der „Konten übertragen“-Code von Google Authenticator funktioniert.
 - **Von Hand:** Dienst, Konto und Secret eintippen (oder einen `otpauth://`-Link einfügen).
 - **Import:** Aegis (JSON, unverschlüsselt), 2FAS (Backup ohne Passwort), Raivo (JSON), Bitwarden Authenticator (JSON), Google Authenticator („Konten übertragen“) oder eine Liste mit `otpauth://`-Links.
