@@ -578,6 +578,14 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
             }
             let fail = |e: String| text(502, &e);
             let parse = |b: &str| serde_json::from_str::<serde_json::Value>(b).unwrap_or_default();
+            let data = if matches!(*op, "cli" | "login" | "start") {
+                match bw_data(st) {
+                    Ok(d) => d,
+                    Err(e) => return fail(e),
+                }
+            } else {
+                PathBuf::new()
+            };
             return match *op {
                 "status" => match bw::call(r.port, "GET", "/status", None) {
                     Ok((_, b)) => {
@@ -634,7 +642,7 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                 }
                 "cli" => {
                     let c = bw_cli(st);
-                    let version = bw::command(&c, &bw_data(st))
+                    let version = bw::command(&c, &data)
                         .arg("--version")
                         .output()
                         .ok()
@@ -650,7 +658,6 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                         return text(400, "client_id und client_secret erforderlich");
                     }
                     let c = bw_cli(st);
-                    let data = bw_data(st);
                     if !r.server.is_empty() {
                         if !bw::valid_server(&r.server) {
                             return text(400, "Ungültige Server-Adresse (https://… erforderlich)");
@@ -692,7 +699,7 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                         );
                     }
                     let c = bw_cli(st);
-                    match bw::command(&c, &bw_data(st))
+                    match bw::command(&c, &data)
                         .args(["serve", "--port", &r.port.to_string()])
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
@@ -891,19 +898,51 @@ fn bw_cli(st: &St) -> bw::Cli {
     bw::find_cli(st.dir.parent())
 }
 /// Datenordner des mitgelieferten bw (Anmeldezustand, Tresor-Zwischenspeicher): ein Wegwerf-Ordner pro Sitzung im Temp-Verzeichnis,
-/// damit auf dem Stick keine Zugangsdaten zurückbleiben. Wird beim Beenden gelöscht.
-fn bw_data(st: &mut St) -> PathBuf {
+/// damit auf dem Stick keine Zugangsdaten zurückbleiben. Wird atomar mit Rechten 0700 angelegt (sonst Abbruch, fail closed),
+/// beim Beenden gelöscht und bei hartem Abbruch vom nächsten Start aufgeräumt (bw_cleanup_stale).
+fn bw_data(st: &mut St) -> Result<PathBuf, String> {
     if st.bw_tmp.is_none() {
-        let d = std::env::temp_dir().join(format!("usbvault-bw-{}", rand_hex(8)));
-        let _ = fs::create_dir_all(&d);
+        let d = std::env::temp_dir().join(format!(
+            "{BW_TMP_PREFIX}{}-{}",
+            std::process::id(),
+            rand_hex(8)
+        ));
+        let mut b = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
-        }
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(&d).map_err(|e| {
+            format!("Der geschützte Arbeitsordner für bw konnte nicht angelegt werden: {e}")
+        })?;
         st.bw_tmp = Some(d);
     }
-    st.bw_tmp.clone().unwrap_or_default()
+    st.bw_tmp
+        .clone()
+        .ok_or_else(|| "kein Arbeitsordner".to_string())
+}
+
+const BW_TMP_PREFIX: &str = "usbvault-bw-";
+
+/// Löscht Arbeitsordner früherer, hart beendeter Sitzungen (Namen mit PID, deren Prozess nicht mehr läuft). Nur Linux (/proc).
+fn bw_cleanup_stale() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    for e in fs::read_dir(std::env::temp_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(BW_TMP_PREFIX) else {
+            continue;
+        };
+        let Some(pid) = rest.split('-').next().and_then(|p| p.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid != std::process::id() && !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
 }
 fn bw_missing() -> String {
     "Bitwarden-CLI (bw) nicht gefunden. Lege die offizielle Datei bw (Windows: bw.exe) in den Ordner usbvault/tools/ neben dem Programm (Quelle: github.com/bitwarden/clients/releases, Release cli-v…) oder installiere es im System.".into()
@@ -917,6 +956,7 @@ fn bw_relock(st: &mut St) {
 }
 
 fn serve() {
+    bw_cleanup_stale();
     let dir = std::env::var("USBVAULT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
@@ -976,9 +1016,13 @@ fn serve() {
     bw_relock(&mut st);
     if let Some(mut c) = st.bw_child.take() {
         let _ = c.kill(); // selbst gestartetes bw serve nicht verwaist zurücklassen
+        let _ = c.wait(); // erst warten, dann löschen (sonst hält bw den Ordner noch offen)
     }
     if let Some(d) = st.bw_tmp.take() {
-        let _ = fs::remove_dir_all(d); // keine Anmeldedaten zurücklassen
+        if fs::remove_dir_all(&d).is_err() {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = fs::remove_dir_all(&d); // zweiter Versuch; sonst räumt der nächste Start auf
+        }
     }
 }
 
@@ -1006,6 +1050,48 @@ mod tests {
     }
     fn tmp() -> PathBuf {
         std::env::temp_dir().join(format!("uv-test-{}", rand_hex(4)))
+    }
+
+    #[test]
+    fn stale_bw_dirs_are_cleaned_but_live_ones_stay() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let t = std::env::temp_dir();
+        let tag = rand_hex(4);
+        let dead = t.join(format!("{BW_TMP_PREFIX}4194303-{tag}")); // PID existiert nicht
+        let live = t.join(format!("{BW_TMP_PREFIX}1-{tag}")); // PID 1 läuft immer
+        let own = t.join(format!("{BW_TMP_PREFIX}{}-{tag}", std::process::id()));
+        let other = t.join(format!("andere-{tag}"));
+        for d in [&dead, &live, &own, &other] {
+            fs::create_dir_all(d).unwrap();
+        }
+        bw_cleanup_stale();
+        assert!(!dead.exists(), "Ordner einer toten Sitzung wird gelöscht");
+        assert!(
+            live.exists() && own.exists() && other.exists(),
+            "laufende Sitzungen und fremde Ordner bleiben"
+        );
+        for d in [&live, &own, &other] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn bw_data_dir_is_private_and_unique() {
+        let mut a = mk(&tmp());
+        let d = bw_data(&mut a).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&d).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        assert_eq!(bw_data(&mut a).unwrap(), d, "pro Sitzung derselbe Ordner");
+        assert_ne!(bw_data(&mut mk(&tmp())).unwrap(), d);
+        let _ = fs::remove_dir_all(d);
     }
 
     #[test]

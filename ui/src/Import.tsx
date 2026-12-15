@@ -217,7 +217,7 @@ function BwConnect({ add, say }: { add: (l: Loaded) => void; say: (m: string) =>
         <details>
           <summary className="small">Anmelden mit API-Schlüssel (ohne Terminal)</summary>
           <div className="stack" style={{ marginTop: 10 }}>
-            <p className="mut small">Den persönlichen API-Schlüssel (<code>client_id</code> und <code>client_secret</code>) findest du in den Bitwarden-Kontoeinstellungen. Er wird nur für die Anmeldung an dein lokales <code>bw</code> übergeben. Der Anmeldezustand liegt in einem Temp-Ordner und wird beim Beenden der App gelöscht, auf dem Stick bleibt nichts zurück. Du meldest dich dafür bei jedem Start neu an. Bei einem EU-Konto: Server <code>https://vault.bitwarden.eu</code>.</p>
+            <p className="mut small">Den persönlichen API-Schlüssel (<code>client_id</code> und <code>client_secret</code>) findest du in den Bitwarden-Kontoeinstellungen. Er wird nur für die Anmeldung an dein lokales <code>bw</code> übergeben. Der Anmeldezustand liegt in einem geschützten Temp-Ordner dieses Rechners (nicht auf dem Stick). Er wird beim Beenden gelöscht; nach einem Absturz räumt der nächste Start ihn weg. Du meldest dich bei jedem Start neu an. Bei einem EU-Konto: Server <code>https://vault.bitwarden.eu</code>.</p>
             <input placeholder="client_id (user.…)" value={cid} onChange={e => setCid(e.target.value)} autoComplete="off" spellCheck={false} />
             <input type="password" placeholder="client_secret" value={csec} onChange={e => setCsec(e.target.value)} autoComplete="off" />
             <input placeholder="Server (optional, z. B. https://vault.bitwarden.eu)" value={srv} onChange={e => setSrv(e.target.value)} autoComplete="off" spellCheck={false} />
