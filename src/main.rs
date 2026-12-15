@@ -109,6 +109,8 @@ struct St {
     bw_tmp: Option<PathBuf>, // Arbeitsordner des mitgelieferten bw: nur für diese Sitzung, wird beim Beenden gelöscht
     bw_login: Option<std::process::Child>, // laufende SSO-Anmeldung (bw login --sso)
     bw_sso: Option<bool>,    // Ergebnis der letzten SSO-Anmeldung
+    bw_pw: Option<bw::PwSession>, // laufende Anmeldung per E-Mail+Passwort (ein bw-Prozess, wartet ggf. auf einen Code)
+    bw_pw_done: Option<(bool, String)>, // Ergebnis der letzten Passwort-Anmeldung
 }
 
 fn rand_bytes<const N: usize>() -> [u8; N] {
@@ -681,6 +683,26 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                             st.bw_login = None;
                         }
                     }
+                    // Passwort-Anmeldung: Zustand abfragen (läuft / wartet auf Code / fertig)
+                    let mut pw_kind: Option<&str> = None;
+                    let pw = match st.bw_pw.as_mut().map(|p| p.poll()) {
+                        None => match &st.bw_pw_done {
+                            Some((true, _)) => "done",
+                            Some((false, _)) => "failed",
+                            None => "none",
+                        },
+                        Some(bw::PwState::Running) => "running",
+                        Some(bw::PwState::NeedsCode(k)) => {
+                            pw_kind = Some(k);
+                            "needs_code"
+                        }
+                        Some(bw::PwState::Done(ok, msg)) => {
+                            st.bw_pw = None;
+                            st.bw_pw_done = Some((ok, msg));
+                            if ok { "done" } else { "failed" }
+                        }
+                    };
+                    let pw_message = st.bw_pw_done.as_ref().map(|(_, m)| m.clone());
                     let sso = if st.bw_login.is_some() {
                         "running"
                     } else {
@@ -701,7 +723,7 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                         None
                     };
                     json(&serde_json::json!({
-                        "sso": sso, "sso_message": sso_message,
+                        "sso": sso, "sso_message": sso_message, "pw": pw, "pw_kind": pw_kind, "pw_message": pw_message,
                         "found": version.is_some(), "bundled": c.bundled, "version": version, "path": c.path.display().to_string(),
                         "login": local.as_ref().and_then(|v| v["status"].as_str()), "email": local.as_ref().and_then(|v| v["userEmail"].as_str()),
                     }))
@@ -731,7 +753,8 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                     }
                 }
                 "login_password" => {
-                    // E-Mail + Master-Passwort (+ Zwei-Faktor). Das Passwort geht nur per Umgebungsvariable (--passwordenv), nie als Argument
+                    // E-Mail + Master-Passwort. Ein einziger bw-Prozess bleibt offen: verlangt Bitwarden einen Code (Zwei-Faktor oder Bestätigung
+                    // eines neuen Geräts), wird er über "login_code" in dieselbe Sitzung geschrieben. Das Passwort geht nur per Umgebungsvariable.
                     if !bw::valid_email(&r.email) || r.password.is_empty() {
                         return text(400, "Gültige E-Mail-Adresse und Passwort erforderlich");
                     }
@@ -741,31 +764,45 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                     if bw::code_needs_method(&r.method, &r.code) {
                         return text(
                             400,
-                            "Bitte die Zwei-Faktor-Art wählen (E-Mail-Code oder Authenticator-App). Ohne Art ignoriert bw den Code und verschickt eine neue E-Mail.",
+                            "Bitte die Zwei-Faktor-Art wählen (E-Mail-Code oder Authenticator-App). Ohne Art ignoriert bw den Code.",
                         );
                     }
                     let c = bw_cli(st);
                     if let Err(e) = bw_set_server(&c, &data, &r.server) {
                         return text(400, &e);
                     }
-                    let mut args = vec![
-                        "login",
-                        r.email.as_str(),
-                        "--passwordenv",
-                        "BW_PASSWORD",
-                        "--nointeraction",
-                    ];
+                    if let Some(mut old) = st.bw_pw.take() {
+                        old.kill(); // eine neue Anmeldung ersetzt die alte (verschickt aber eine neue E-Mail)
+                    }
+                    let mut cmd = bw::command(&c, &data);
+                    cmd.args(["login", r.email.as_str(), "--passwordenv", "BW_PASSWORD"])
+                        .env("BW_PASSWORD", &r.password)
+                        .env_remove("BW_NOINTERACTION");
                     if !r.method.is_empty() {
-                        args.extend(["--method", r.method.as_str()]);
+                        cmd.args(["--method", r.method.as_str()]);
                     }
                     if !r.code.is_empty() {
-                        args.extend(["--code", r.code.as_str()]);
+                        cmd.args(["--code", r.code.as_str()]);
                     }
-                    match bw_login_run(&c, &data, &args, &[("BW_PASSWORD", &r.password)]) {
-                        Some((ok, message)) => {
-                            json(&serde_json::json!({ "ok": ok, "message": message }))
+                    match bw::PwSession::start(cmd) {
+                        Ok(sess) => {
+                            st.bw_pw = Some(sess);
+                            st.bw_pw_done = None;
+                            json(&serde_json::json!({ "started": true }))
                         }
-                        None => fail(bw_missing()),
+                        Err(_) => fail(bw_missing()),
+                    }
+                }
+                "login_code" => {
+                    if !bw::valid_code(&r.code) || r.code.is_empty() {
+                        return text(400, "Code erforderlich (nur Buchstaben und Ziffern)");
+                    }
+                    match st.bw_pw.as_mut() {
+                        Some(sess) => match sess.send_code(&r.code) {
+                            Ok(()) => json(&serde_json::json!({ "sent": true })),
+                            Err(e) => fail(e),
+                        },
+                        None => text(409, "Keine laufende Anmeldung (bitte erneut anmelden)"),
                     }
                 }
                 "login_sso" => {
@@ -803,6 +840,10 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                     }
                 }
                 "login_cancel" => {
+                    if let Some(mut p) = st.bw_pw.take() {
+                        p.kill();
+                    }
+                    st.bw_pw_done = None;
                     if let Some(mut c) = st.bw_login.take() {
                         let _ = c.kill();
                         let _ = c.wait();
@@ -1169,6 +1210,8 @@ fn serve() {
         bw_tmp: None,
         bw_login: None,
         bw_sso: None,
+        bw_pw: None,
+        bw_pw_done: None,
     };
     for mut rq in server.incoming_requests() {
         let r = handle(&mut st, &mut rq);
@@ -1178,6 +1221,9 @@ fn serve() {
         }
     }
     bw_relock(&mut st);
+    if let Some(mut p) = st.bw_pw.take() {
+        p.kill();
+    }
     if let Some(mut c) = st.bw_login.take() {
         let _ = c.kill();
         let _ = c.wait();
@@ -1216,6 +1262,8 @@ mod tests {
             bw_tmp: None,
             bw_login: None,
             bw_sso: None,
+            bw_pw: None,
+            bw_pw_done: None,
         }
     }
     fn tmp() -> PathBuf {

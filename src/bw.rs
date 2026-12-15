@@ -7,6 +7,7 @@ use std::{
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::Command,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -78,6 +79,154 @@ pub fn valid_identifier(s: &str) -> bool {
         && !s.starts_with('-')
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+// ---------- Interaktive Anmeldesitzung (E-Mail + Passwort) ----------
+// Für die Bestätigung eines neuen Geräts gibt es im bw KEINEN Parameter: der Code wird nur über eine interaktive Eingabe gelesen,
+// und Bitwarden verschickt bei jedem Anmeldeversuch eine neue E-Mail. Darum bleibt EIN bw-Prozess offen, wir erkennen die
+// Aufforderung in seiner Ausgabe und schreiben den Code in dieselbe Sitzung (so entsteht genau eine E-Mail).
+
+/// Entfernt Terminal-Steuersequenzen (Farben, Cursor) aus der bw-Ausgabe.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            if it.next_if_eq(&'[').is_some() {
+                while it.next_if(|d| !d.is_ascii_alphabetic()).is_some() {}
+                it.next(); // Endbuchstabe
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Letzte aussagekräftige Zeile (ohne Aufforderungen und Stacktrace-Zeilen), höchstens 200 Zeichen.
+pub fn last_message(text: &str) -> String {
+    text.replace('\r', "\n")
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| {
+            !l.is_empty()
+                && !l.starts_with("at ")
+                && !l.contains("Enter OTP")
+                && !l.contains("Two-step login code")
+                && !l.contains("BW_SESSION")
+        })
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect()
+}
+
+#[derive(Debug, PartialEq)]
+pub enum PwState {
+    Running,
+    /// bw wartet auf einen Code: "device" = Bestätigung eines neuen Geräts, "twofactor" = Zwei-Faktor-Code
+    NeedsCode(&'static str),
+    /// Prozess beendet: (Erfolg, Meldung)
+    Done(bool, String),
+}
+
+pub struct PwSession {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    out: Arc<Mutex<String>>,
+    answered: usize, // so viel Ausgabe gehörte zu bereits beantworteten Aufforderungen
+}
+
+impl PwSession {
+    pub fn start(mut cmd: Command) -> std::io::Result<PwSession> {
+        use std::process::Stdio;
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn()?;
+        let out = Arc::new(Mutex::new(String::new()));
+        let streams: [Option<Box<dyn Read + Send>>; 2] = [
+            child
+                .stdout
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        ];
+        for mut s in streams.into_iter().flatten() {
+            let out = out.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = s.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut o) = out.lock() {
+                        if o.len() < 256 * 1024 {
+                            o.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        }
+                    }
+                }
+            });
+        }
+        let stdin = child.stdin.take();
+        Ok(PwSession {
+            child,
+            stdin,
+            out,
+            answered: 0,
+        })
+    }
+
+    fn text(&self) -> String {
+        self.out.lock().map(|o| o.clone()).unwrap_or_default()
+    }
+
+    pub fn poll(&mut self) -> PwState {
+        if let Ok(Some(status)) = self.child.try_wait() {
+            std::thread::sleep(Duration::from_millis(150)); // restliche Ausgabe einsammeln
+            let msg = last_message(&strip_ansi(&self.text()));
+            return PwState::Done(
+                status.success(),
+                if status.success() {
+                    "You are logged in!".into()
+                } else {
+                    msg
+                },
+            );
+        }
+        let raw = self.text();
+        let new = strip_ansi(raw.get(self.answered..).unwrap_or(""));
+        if new.contains("Two-step login method:") {
+            self.kill(); // Listenauswahl lässt sich ohne Terminal nicht bedienen
+            return PwState::Done(false, "Bitte die Zwei-Faktor-Art wählen (E-Mail-Code oder Authenticator-App) und erneut anmelden.".into());
+        }
+        if new.contains("New device verification required") {
+            PwState::NeedsCode("device")
+        } else if new.contains("Two-step login code") {
+            PwState::NeedsCode("twofactor")
+        } else {
+            PwState::Running
+        }
+    }
+
+    /// Schreibt den Code als Zeile in die laufende Sitzung (die E-Mail wurde schon verschickt, es kommt keine zweite).
+    pub fn send_code(&mut self, code: &str) -> Result<(), String> {
+        let stdin = self.stdin.as_mut().ok_or("keine laufende Anmeldung")?;
+        writeln!(stdin, "{code}")
+            .and_then(|_| stdin.flush())
+            .map_err(|e| e.to_string())?;
+        self.answered = self.text().len();
+        Ok(())
+    }
+
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 const MAX_RESPONSE: usize = 64 << 20;
@@ -221,6 +370,78 @@ mod tests {
                 && !valid_identifier("-evil")
                 && !valid_identifier("a b")
                 && !valid_identifier("a/b")
+        );
+    }
+
+    #[test]
+    fn strips_ansi_and_picks_last_message() {
+        assert_eq!(
+            strip_ansi("\x1b[32m?\x1b[39m Code \x1b[2K\x1b[1G ok"),
+            "? Code  ok"
+        );
+        let t = "? New device verification required. Enter OTP sent to login email: 1\nInvalid New Device OTP\n    at Foo (bw.js:1)\n";
+        assert_eq!(last_message(t), "Invalid New Device OTP");
+    }
+
+    #[cfg(unix)]
+    fn fake_bw(body: &str) -> Command {
+        use std::os::unix::fs::PermissionsExt;
+        let p = std::env::temp_dir().join(format!("fakebw-{}-{}", std::process::id(), body.len()));
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Command::new(p)
+    }
+
+    #[cfg(unix)]
+    fn wait_for(s: &mut PwSession, want: impl Fn(&PwState) -> bool) -> PwState {
+        for _ in 0..100 {
+            let st = s.poll();
+            if want(&st) {
+                return st;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        s.poll()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_asks_for_code_then_logs_in_with_one_process() {
+        // wie bw: Aufforderung auf stderr, liest EINE Zeile von stdin, meldet Erfolg nur beim richtigen Code
+        let mut s = PwSession::start(fake_bw("echo 'New device verification required. Enter OTP sent to login email:' >&2; read c; [ \"$c\" = 123456 ] && echo 'You are logged in!' || { echo 'Invalid New Device OTP' >&2; exit 1; }")).unwrap();
+        assert_eq!(
+            wait_for(&mut s, |x| matches!(x, PwState::NeedsCode(_))),
+            PwState::NeedsCode("device")
+        );
+        s.send_code("123456").unwrap();
+        assert_eq!(
+            wait_for(&mut s, |x| matches!(x, PwState::Done(..))),
+            PwState::Done(true, "You are logged in!".into())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_reports_wrong_code_and_unanswerable_method_list() {
+        let mut s = PwSession::start(fake_bw(
+            "echo 'Two-step login code:' >&2; read c; echo 'Invalid code' >&2; exit 1",
+        ))
+        .unwrap();
+        assert_eq!(
+            wait_for(&mut s, |x| matches!(x, PwState::NeedsCode(_))),
+            PwState::NeedsCode("twofactor")
+        );
+        s.send_code("000000").unwrap();
+        assert_eq!(
+            wait_for(&mut s, |x| matches!(x, PwState::Done(..))),
+            PwState::Done(false, "Invalid code".into())
+        );
+        let mut m =
+            PwSession::start(fake_bw("echo 'Two-step login method:' >&2; sleep 30")).unwrap();
+        let st = wait_for(&mut m, |x| matches!(x, PwState::Done(..)));
+        assert!(
+            matches!(st, PwState::Done(false, ref t) if t.contains("Zwei-Faktor-Art")),
+            "{st:?}"
         );
     }
 

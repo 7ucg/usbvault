@@ -175,7 +175,7 @@ function Export({ items, say }: { items: Item[]; say: (m: string) => void }) {
 }
 
 interface BwState { status?: string; email?: string; server?: string }
-interface BwCli { found: boolean; bundled: boolean; version: string | null; path: string; login?: string | null; email?: string | null; sso?: string; sso_message?: string | null }
+interface BwCli { found: boolean; bundled: boolean; version: string | null; path: string; login?: string | null; email?: string | null; sso?: string; sso_message?: string | null; pw?: string; pw_kind?: string | null; pw_message?: string | null }
 
 /** Lokale Verbindung zum Bitwarden-CLI (`bw serve`): Einträge lesen und in die Importvorschau laden. Experimentell. */
 function BwConnect({ add, say, items, reload }: { add: (l: Loaded) => void; say: (m: string) => void; items: Item[]; reload: () => Promise<void> }) {
@@ -185,8 +185,8 @@ function BwConnect({ add, say, items, reload }: { add: (l: Loaded) => void; say:
   const [pw, setPw] = useState('')
   const [cid, setCid] = useState(''); const [csec, setCsec] = useState(''); const [srv, setSrv] = useState('')
   const [how, setHow] = useState<'apikey' | 'password' | 'sso'>('apikey')
-  const [needCode, setNeedCode] = useState(false)
-  const [mail, setMail] = useState(''); const [lpw, setLpw] = useState(''); const [meth, setMeth] = useState(''); const [code, setCode] = useState(''); const [org, setOrg] = useState('')
+  const [otp, setOtp] = useState('')
+  const [mail, setMail] = useState(''); const [lpw, setLpw] = useState(''); const [meth, setMeth] = useState(''); const [org, setOrg] = useState('')
   const [msg, setMsg] = useState('')
   const [busy, setBusy] = useState(false)
   const [selId, setSelId] = useState('')
@@ -217,27 +217,22 @@ function BwConnect({ add, say, items, reload }: { add: (l: Loaded) => void; say:
     else setSelId((await (await api('POST', '/api/item', JSON.stringify(body))).json()).id)
     await reload(); say('Zugang im verschlüsselten Tresor gespeichert')
   })
-  const wantsCode = (m?: string) => /code|otp|verification|two-?step|two-?factor/i.test(m ?? '')
   const afterLogin = async (r: { ok: boolean; message?: string }) => {
-    const code = !r.ok && wantsCode(r.message)
-    setNeedCode(code)
-    setMsg(r.ok ? '' : code ? `Bitwarden verlangt einen Code. E-Mail und Passwort wurden akzeptiert. Der Code kommt per E-Mail (Zwei-Faktor oder Bestätigung eines neuen Geräts) oder aus deiner Authenticator-App. Wähle unten die Art, trage den Code ein und klicke auf „Mit Code anmelden“. (Meldung von bw: ${r.message})` : r.message || 'Anmeldung fehlgeschlagen')
-    if (r.ok) { setCode(''); say('Bei Bitwarden angemeldet'); setCli(await call('cli')) }
+    setMsg(r.ok ? '' : r.message || 'Anmeldung fehlgeschlagen')
+    if (r.ok) { say('Bei Bitwarden angemeldet'); setCli(await call('cli')) }
   }
   const login = () => guard(async () => { const r = await call('login', { client_id: cid, client_secret: csec, server: srv }); setCsec(''); await afterLogin(r) })
-  const loginPw = () => guard(async () => {
-    const r = await call('login_password', { email: mail, password: lpw, method: meth, code: meth ? code : '', server: srv })
-    if (r.ok || !wantsCode(r.message)) setLpw('') // bei Code-Abfrage bleibt es für den zweiten Versuch stehen
-    await afterLogin(r)
-  })
+  // E-Mail + Passwort: ein bw-Prozess läuft im Hintergrund und fragt bei Bedarf nach einem Code (Zwei-Faktor oder neues Gerät)
+  const loginPw = () => guard(async () => { await call('login_password', { email: mail, password: lpw, method: meth, server: srv }); setLpw(''); setOtp(''); setCli(await call('cli')) })
+  const sendOtp = () => guard(async () => { await call('login_code', { code: otp }); setOtp(''); setCli(await call('cli')) })
   const loginSso = () => guard(async () => { await call('login_sso', { identifier: org, server: srv }); setCli(await call('cli')) })
-  const cancelSso = () => guard(async () => { await call('login_cancel'); setCli(await call('cli')) })
+  const cancelSso = () => guard(async () => { await call('login_cancel'); setOtp(''); setCli(await call('cli')) })
   // SSO läuft im Browser: Status abfragen, bis es fertig ist
   useEffect(() => {
-    if (cli?.sso !== 'running') return
-    const t = setInterval(() => { call('cli').then(c => { setCli(c); if (c.sso === 'done') say('Per SSO bei Bitwarden angemeldet') }).catch(() => {}) }, 2000)
+    if (cli?.sso !== 'running' && cli?.pw !== 'running' && cli?.pw !== 'needs_code') return
+    const t = setInterval(() => { call('cli').then(c => { setCli(c); if (c.sso === 'done') say('Per SSO bei Bitwarden angemeldet'); if (c.pw === 'done') say('Bei Bitwarden angemeldet') }).catch(() => {}) }, 1200)
     return () => clearInterval(t)
-  }, [cli?.sso]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [cli?.sso, cli?.pw]) // eslint-disable-line react-hooks/exhaustive-deps
   const unlock = () => guard(async () => {
     const r = await call('unlock', { password: pw }); setPw('')
     if (!r.ok) setMsg(r.message || 'Entsperren fehlgeschlagen'); setSt(await call('status'))
@@ -270,7 +265,7 @@ function BwConnect({ add, say, items, reload }: { add: (l: Loaded) => void; say:
             )}
             <div className="tabs3" role="tablist" aria-label="Anmeldeart">
               {([['apikey', 'API-Schlüssel'], ['password', 'E-Mail + Passwort'], ['sso', 'SSO']] as const).map(([k, l]) => (
-                <button key={k} role="tab" aria-selected={how === k} className={how === k ? 'on' : ''} onClick={() => { setHow(k); setMsg(''); setNeedCode(false) }}>{l}</button>
+                <button key={k} role="tab" aria-selected={how === k} className={how === k ? 'on' : ''} onClick={() => { setHow(k); setMsg('') }}>{l}</button>
               ))}
             </div>
             <p className="mut small">Der Anmeldezustand liegt in einem geschützten Temp-Ordner dieses Rechners (nicht auf dem Stick). Er wird beim Beenden gelöscht; nach einem Absturz räumt der nächste Start ihn weg. Du meldest dich bei jedem Start neu an. Bei einem EU-Konto: Server <code>https://vault.bitwarden.eu</code>.</p>
@@ -280,18 +275,24 @@ function BwConnect({ add, say, items, reload }: { add: (l: Loaded) => void; say:
               <input type="password" placeholder="client_secret" value={csec} onChange={e => setCsec(e.target.value)} autoComplete="off" />
             </>}
             {how === 'password' && <>
-              <p className="mut small">Anmeldung mit E-Mail-Adresse und Master-Passwort. Das Passwort geht nur über eine Umgebungsvariable an dein lokales <code>bw</code>, nie in die Befehlszeile. Hat dein Konto Zwei-Faktor, wähle die Art und gib den Code ein (FIDO2 und Duo kann das CLI nicht, nimm dafür den API-Schlüssel). Bei Bitwarden-Cloud kann eine Bestätigung neuer Geräte per E-Mail nötig sein, dann ist der API-Schlüssel der einfachere Weg.</p>
+              <p className="mut small">Anmeldung mit E-Mail-Adresse und Master-Passwort. Das Passwort geht nur über eine Umgebungsvariable an dein lokales <code>bw</code>, nie in die Befehlszeile. Verlangt Bitwarden einen Code (Zwei-Faktor oder Bestätigung eines neuen Geräts), erscheint hier ein Eingabefeld. Es wird <b>nur eine E-Mail</b> verschickt. Klicke nicht erneut auf „Anmelden“, das würde einen neuen Code auslösen und den alten ungültig machen. FIDO2 und Duo kann das CLI nicht, nimm dafür den API-Schlüssel.</p>
               <input type="email" placeholder="E-Mail-Adresse" value={mail} onChange={e => setMail(e.target.value)} autoComplete="off" spellCheck={false} />
               <input type="password" placeholder="Master-Passwort" value={lpw} onChange={e => setLpw(e.target.value)} autoComplete="off" />
-              <div className="grid2">
-                <label style={{ margin: 0 }}>Zwei-Faktor
-                  <select value={meth} onChange={e => setMeth(e.target.value)}>
-                    <option value="">Keiner</option><option value="0">Authenticator-App</option><option value="1">E-Mail-Code</option><option value="3">YubiKey (OTP)</option>
-                  </select></label>
-                {(meth || needCode) && <label style={{ margin: 0 }}>Code<input autoFocus={needCode} value={code} onChange={e => setCode(e.target.value.replace(/\s/g, ''))} inputMode="numeric" autoComplete="off" /></label>}
-              </div>
-              {needCode && !meth && <div className="notice bad"><Icon n="warn" s={16} /><span><b>Wichtig: Wähle die Zwei-Faktor-Art</b> (E-Mail-Code oder Authenticator-App), bevor du den Code absendest. Ohne Art ignoriert <code>bw</code> deinen Code und verschickt bei jedem Versuch eine <b>neue E-Mail</b>, wodurch der alte Code ungültig wird. Verwende immer den <b>neuesten</b> Code.</span></div>}
-              {meth === '1' && <p className="mut small">E-Mail-Code: Klicke zuerst <b>ohne Code</b> auf „Anmelden“, Bitwarden schickt dann eine E-Mail. Trage <b>diesen</b> Code ein und klicke auf „Mit Code anmelden“. Jeder Versuch ohne Code verschickt eine neue Mail und macht den alten Code ungültig.</p>}
+              <label style={{ margin: 0 }}>Zwei-Faktor-Art (nur falls dein Konto Zwei-Faktor nutzt)
+                <select value={meth} onChange={e => setMeth(e.target.value)}>
+                  <option value="">Keine / weiß ich nicht</option><option value="0">Authenticator-App</option><option value="1">E-Mail-Code</option><option value="3">YubiKey (OTP)</option>
+                </select></label>
+              {cli.pw === 'running' && <p className="small"><b>Melde bei Bitwarden an …</b> Das kann einige Sekunden dauern.</p>}
+              {cli.pw === 'needs_code' && (
+                <div className="notice ok" style={{ alignItems: 'stretch', flexDirection: 'column' }}>
+                  <span><b>{cli.pw_kind === 'device' ? 'Bitwarden hat dir einen Code per E-Mail geschickt (Bestätigung eines neuen Geräts).' : 'Bitwarden verlangt deinen Zwei-Faktor-Code.'}</b> Trage ihn hier ein. Es wurde nur <b>eine</b> E-Mail verschickt, öffne die neueste.</span>
+                  <div className="inline" style={{ marginTop: 8 }}>
+                    <input autoFocus value={otp} onChange={e => setOtp(e.target.value.replace(/\s/g, ''))} onKeyDown={e => { if (e.key === 'Enter' && otp && !busy) sendOtp() }} inputMode="numeric" placeholder="Code" autoComplete="off" />
+                    <button className="btn primary" disabled={busy || !otp} onClick={sendOtp}>Code senden</button>
+                  </div>
+                </div>
+              )}
+              {cli.pw === 'failed' && <div className="err" role="alert">Anmeldung fehlgeschlagen{cli.pw_message ? `: ${cli.pw_message}` : ''}</div>}
             </>}
             {how === 'sso' && <>
               <p className="mut small">Anmeldung über deine Firma (Single Sign-On). <code>bw</code> öffnet dafür den Browser. Gib die Organisationskennung an, falls bekannt. Danach brauchst du zum Entsperren trotzdem dein Master-Passwort. Nicht möglich bei Konten, die über vertrauenswürdige Geräte beigetreten sind.</p>
@@ -302,7 +303,9 @@ function BwConnect({ add, say, items, reload }: { add: (l: Loaded) => void; say:
             <input placeholder="Server (optional, z. B. https://vault.bitwarden.eu)" value={srv} onChange={e => setSrv(e.target.value)} autoComplete="off" spellCheck={false} />
             <div className="row">
               {how === 'apikey' && <button className="btn primary" disabled={busy || !cid || !csec} onClick={login}>Anmelden</button>}
-              {how === 'password' && <button className="btn primary" disabled={busy || !mail || !lpw || (!!code && !meth)} onClick={loginPw} title={code && !meth ? 'Erst die Zwei-Faktor-Art wählen' : undefined}>{needCode && code ? 'Mit Code anmelden' : 'Anmelden'}</button>}
+              {how === 'password' && (cli.pw === 'running' || cli.pw === 'needs_code'
+                ? <button className="btn" disabled={busy} onClick={cancelSso}>Abbrechen</button>
+                : <button className="btn primary" disabled={busy || !mail || !lpw} onClick={loginPw}>Anmelden</button>)}
               {how === 'sso' && (cli.sso === 'running'
                 ? <button className="btn" disabled={busy} onClick={cancelSso}>Abbrechen</button>
                 : <button className="btn primary" disabled={busy} onClick={loginSso}>Mit SSO anmelden</button>)}
