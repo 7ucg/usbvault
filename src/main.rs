@@ -2,8 +2,8 @@
 // Läuft als lokaler Webserver auf 127.0.0.1, Daten liegen verschlüsselt in ./vault neben dem Programm.
 use argon2::Argon2;
 use chacha20poly1305::{
-    aead::{Aead, Payload},
     ChaCha20Poly1305, KeyInit,
+    aead::{Aead, Payload},
 };
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Cursor, path::PathBuf, process::Command};
@@ -143,7 +143,14 @@ fn reply(code: u16, ctype: &str, body: Vec<u8>) -> Resp {
         ("Content-Type", ctype),
         ("Cache-Control", "no-store"),
         ("X-Content-Type-Options", "nosniff"),
-        ("Content-Security-Policy", if ctype.starts_with("text/html") { "default-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'" } else { "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'" }),
+        (
+            "Content-Security-Policy",
+            if ctype.starts_with("text/html") {
+                "default-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'"
+            } else {
+                "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'"
+            },
+        ),
     ] {
         r.add_header(Header::from_bytes(k, v).unwrap());
     }
@@ -176,13 +183,17 @@ fn mime(name: &str) -> &'static str {
     }
 }
 
-fn cookie_token(rq: &Request) -> Option<String> {
+fn cookie_token(rq: &Request, port: u16) -> Option<String> {
     let h = rq.headers().iter().find(|h| h.field.equiv("Cookie"))?;
+    let pre = format!("t{port}=");
     h.value
         .as_str()
         .split(';')
-        .find_map(|p| p.trim().strip_prefix("t=").map(String::from))
+        .find_map(|p| p.trim().strip_prefix(pre.as_str()).map(String::from))
 }
+
+const MAX_SMALL: usize = 64 * 1024; // Passwort/JSON
+const MAX_BLOB: usize = 1 << 30; // shortcut: 1 GiB pro Datei, da komplett im RAM; bei Bedarf Streaming einbauen
 
 fn body(rq: &mut Request) -> Vec<u8> {
     let mut b = Vec::new();
@@ -205,17 +216,43 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
     let url = rq.url().split('?').next().unwrap_or("").to_string();
     let parts: Vec<&str> = url.trim_matches('/').split('/').collect();
 
+    if method != Method::Get {
+        // CSRF: Browser senden bei Schreibzugriffen immer Origin; nur unsere eigene Seite ist erlaubt
+        let origin = rq
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("Origin"))
+            .map(|h| h.value.as_str().to_string())
+            .unwrap_or_default();
+        if origin != format!("http://{host}") {
+            return reply(403, "text/plain", b"origin".to_vec());
+        }
+        // Größenlimit schon vor dem Lesen (auch vor dem Login); chunked wird abgelehnt, fehlende Länge = kein Body
+        let max = if method == Method::Put && parts.len() == 3 && parts[1] == "blob" {
+            MAX_BLOB
+        } else {
+            MAX_SMALL
+        };
+        let chunked = rq
+            .headers()
+            .iter()
+            .any(|h| h.field.equiv("Transfer-Encoding"));
+        if chunked || rq.body_length().is_some_and(|n| n > max) {
+            return reply(413, "text/plain", b"zu gross".to_vec());
+        }
+    }
+
     match (&method, parts.as_slice()) {
         (Method::Get, [""]) => {
             return reply(
                 200,
                 "text/html; charset=utf-8",
                 include_bytes!("../ui/dist/index.html").to_vec(),
-            )
+            );
         }
         (Method::Get, ["api", "state"]) => {
             let unlocked =
-                st.key.is_some() && cookie_token(rq).as_deref() == Some(st.token.as_str());
+                st.key.is_some() && cookie_token(rq, st.port).as_deref() == Some(st.token.as_str());
             return json(
                 &serde_json::json!({ "exists": st.dir.join("index.enc").exists(), "unlocked": unlocked }),
             );
@@ -230,7 +267,10 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
             r.add_header(
                 Header::from_bytes(
                     "Set-Cookie",
-                    format!("t={}; HttpOnly; SameSite=Strict; Path=/", st.token),
+                    format!(
+                        "t{}={}; HttpOnly; SameSite=Strict; Path=/",
+                        st.port, st.token
+                    ),
                 )
                 .unwrap(),
             );
@@ -243,7 +283,7 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
     let Some(key) = st.key else {
         return reply(401, "text/plain", b"gesperrt".to_vec());
     };
-    if cookie_token(rq).as_deref() != Some(st.token.as_str()) {
+    if cookie_token(rq, st.port).as_deref() != Some(st.token.as_str()) {
         return reply(401, "text/plain", b"gesperrt".to_vec());
     }
 
