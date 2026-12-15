@@ -35,6 +35,7 @@ Der Tresor liegt im Ordner `vault/` neben dem Programm. Kopierst du den ganzen O
 | Bereich | Funktionen |
 |---|---|
 | **Einträge** | Logins, Notizen, Dateien (auch Bilder, ZIPs, beliebige Formate), Passkeys, VPN-Konfigurationen (WireGuard `.conf`, OpenVPN `.ovpn`), Authenticator-Konten, Anwendungen, Karten (Kartennummer-Prüfung, Marke), WLAN (mit QR-Code zum Scannen) |
+| **Dateien ansehen und bearbeiten** | Eingebauter Viewer: **Text** (`.txt`, `.md`, `.json`, `.log`, `.conf` …) anzeigen und bearbeiten, **CSV/TSV** als Tabelle (sortieren, suchen, Zellen ändern, Zeilen und Spalten hinzufügen oder löschen, Trennzeichen und Zeilenende bleiben erhalten), **PDF** seitenweise mit Zoom (pdf.js, nur Ansicht). Neue `.txt` und `.csv` über „Neu“. Bilder, Audio und Video spielen direkt ab. Text und CSV bis 5 MB |
 | **Ordnen** | Favoriten, Tags, Sortierung nach Name, Änderung oder Erstellung, Suche, Schnellsuche mit Strg+K |
 | **Sicherheit der Einträge** | Passwort-Generator, Stärke-Anzeige, Sicherheitscheck (schwach, doppelt, alt, ohne 2FA), Passwort-Verlauf (letzte 10), Geheimnisse werden nach 20 s wieder verborgen, Zwischenablage wird automatisch geleert |
 | **Papierkorb** | Gelöschtes bleibt 30 Tage im Papierkorb, mit „Rückgängig“ |

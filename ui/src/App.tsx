@@ -116,6 +116,14 @@ function Vault({ prefs, setPrefs, dir, drive, platform, onQuit }: { prefs: Prefs
   const trySel = (id: string | null) => { if (id !== sel && !guard()) return; dirty.current = false; setSel(id) }
   const go = (v: View) => { if (v !== view && !guard()) return; dirty.current = false; setView(v); if (!WIDE.includes(v)) setSel(null) }
 
+  async function createFile(name: string) {
+    setMenu(false)
+    if (!guard()) return
+    dirty.current = false
+    const made: Item = await (await api('POST', '/api/item', JSON.stringify({ kind: 'file', name }))).json()
+    await load(); setView(v => (WIDE.includes(v) || v === 'trash' ? 'all' : v)); setSel(made.id)
+  }
+
   async function create(kind: Kind) {
     setMenu(false)
     if (kind === 'file') { fileIn.current?.click(); return }
@@ -204,6 +212,8 @@ function Vault({ prefs, setPrefs, dir, drive, platform, onQuit }: { prefs: Prefs
 
   const commands: Cmd[] = [
     ...KINDS.filter(k => k.kind !== 'bitwarden').map(k => ({ id: 'new-' + k.kind, label: k.kind === 'file' ? 'Datei hochladen' : `Neu: ${k.label}`, icon: k.icon, run: () => create(k.kind) })),
+    { id: 'new-txt', label: 'Neu: Textdatei (.txt)', icon: 'note', run: () => createFile('Neue Textdatei.txt') },
+    { id: 'new-csv', label: 'Neu: Tabelle (.csv)', icon: 'all', run: () => createFile('Neue Tabelle.csv') },
     { id: 'home', label: 'Zur Übersicht', icon: 'home', run: () => go('home') },
     { id: 'auth', label: 'Authenticator (2FA-Codes)', icon: 'clock', run: () => go('auth') },
     { id: 'generator', label: 'Passwort-Generator', icon: 'wand', run: () => go('generator') },
@@ -281,6 +291,8 @@ function Vault({ prefs, setPrefs, dir, drive, platform, onQuit }: { prefs: Prefs
                 {menu && (
                   <div className="menu" role="menu" onMouseLeave={() => setMenu(false)}>
                     {KINDS.filter(k => k.kind !== 'bitwarden').map(k => <button key={k.kind} role="menuitem" onClick={() => create(k.kind)}><Icon n={k.icon} s={16} /> {k.kind === 'file' ? 'Datei hochladen' : k.label}</button>)}
+                    <button role="menuitem" onClick={() => createFile('Neue Textdatei.txt')}><Icon n="note" s={16} /> Neue Textdatei</button>
+                    <button role="menuitem" onClick={() => createFile('Neue Tabelle.csv')}><Icon n="all" s={16} /> Neue Tabelle (CSV)</button>
                   </div>
                 )}
               </div>

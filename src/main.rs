@@ -597,7 +597,7 @@ fn valid_backup_name(n: &str) -> Option<u64> {
 fn reply(code: u16, ctype: &str, body: Vec<u8>) -> Resp {
     let mut r = Response::from_data(body).with_status_code(code);
     let csp = if ctype.starts_with("text/html") {
-        "default-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'"
+        "default-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; worker-src blob:"
     } else {
         "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'"
     };

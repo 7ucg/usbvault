@@ -234,3 +234,15 @@ test('Apple Passwörter, RoboForm (Pwd), Keeper (deutsche Spalten)', () => {
   const kp = parseImport('Ordner,Titel,Login,Passwort,Website,Notizen\nF,GH,u,p,https://github.com,n')
   assert.equal(kp.items[0].name, 'GH'); assert.equal(kp.items[0].secret, 'p')
 })
+
+test('CSV schreiben: Rundlauf mit Anführungszeichen, Komma, Zeilenumbruch und Semikolon', async () => {
+  const { readCsv, writeCsv } = await import('./csv.ts')
+  const src = 'Name;Notiz;Zahl\r\n"Müller; Anna";"sagt ""Hallo""\nund tschüss";3\r\nB;;4\r\n'
+  const c = readCsv(src)
+  assert.equal(c.delim, ';'); assert.equal(c.eol, '\r\n')
+  assert.deepEqual(c.rows[1], ['Müller; Anna', 'sagt "Hallo"\nund tschüss', '3'])
+  assert.equal(writeCsv(c), src, 'unverändert zurückgeschrieben')
+  c.rows[2][1] = 'a,b'
+  assert.deepEqual(readCsv(writeCsv(c)).rows[2], ['B', 'a,b', '4'], 'nach Änderung wieder lesbar')
+  assert.equal(readCsv('﻿a,b\n1,2').bom, true)
+})

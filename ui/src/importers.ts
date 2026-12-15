@@ -26,10 +26,15 @@ function mk(p: Partial<Imp>): Imp {
 }
 
 // ---------- CSV ----------
+/** Trennzeichen einer CSV-Datei (Komma, Semikolon oder Tab) nach der Kopfzeile. */
+export function csvDelimiter(src: string) {
+  const first = src.replace(/^﻿/, '').split(/\r?\n/, 1)[0]
+  return [',', ';', '\t'].map(d => [d, first.split(d).length] as const).sort((a, b) => b[1] - a[1])[0][0]
+}
+
 export function parseCsv(src: string): string[][] {
   const t = src.replace(/^﻿/, '')
-  const first = t.split(/\r?\n/, 1)[0]
-  const delim = [',', ';', '\t'].map(d => [d, first.split(d).length] as const).sort((a, b) => b[1] - a[1])[0][0]
+  const delim = csvDelimiter(t)
   const rows: string[][] = []
   let row: string[] = [], cur = '', q = false
   for (let i = 0; i < t.length; i++) {

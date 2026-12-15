@@ -2,6 +2,8 @@ import qrcode from 'qrcode-generator'
 import { useEffect, useState } from 'react'
 import Icon from './Icon'
 import { Meter } from './Screens'
+import { lazy, Suspense } from 'react'
+import { TextView, CsvView, isCsvExt, isPdfExt, isTextExt, MAX_EDIT } from './Viewer'
 import { api, cardBrand, changed, ext, fmtDate, fmtSize, genPassword, groupCard, kindMeta, luhn, relTime, tagsOf, totpCode, type Item } from './lib'
 
 interface Props {
@@ -44,6 +46,9 @@ export default function Detail({ item, reload, say, copy, onDelete, onRestore, o
   const [f, setF] = useState(item)
   const [text, setText] = useState<string | null>(null)
   const [orig, setOrig] = useState('')
+  const [edit, setEdit] = useState(item.kind === 'file' && item.size === 0) // neue, leere Datei: gleich bearbeiten
+  const fe = ext(item.name)
+  const textFile = item.kind === 'file' && (isTextExt(fe) || isCsvExt(fe)) && item.size <= MAX_EDIT
   const [len, setLen] = useState(22)
   const [sym, setSym] = useState(true)
   const set = <K extends keyof Item>(k: K, v: Item[K]) => setF(p => ({ ...p, [k]: v }))
@@ -53,8 +58,8 @@ export default function Detail({ item, reload, say, copy, onDelete, onRestore, o
   const src = `/api/blob/${item.id}`
 
   useEffect(() => {
-    if (meta.blob) api('GET', src).then(r => r.text()).then(t => { setText(t); setOrig(t) })
-  }, [meta.blob, src])
+    if (meta.blob || textFile) api('GET', src).then(r => r.text()).then(t => { setText(t); setOrig(t) })
+  }, [meta.blob, textFile, src])
 
   const dirty = (['name', 'user', 'secret', 'url', 'note', 'tags', 'totp'] as const).some(k => f[k] !== item[k])
     || JSON.stringify(f.extra ?? {}) !== JSON.stringify(item.extra ?? {}) || (text !== null && text !== orig)
@@ -213,7 +218,16 @@ export default function Detail({ item, reload, say, copy, onDelete, onRestore, o
       </>}
 
       {item.kind === 'text' && <label>Inhalt<textarea className="big mono" value={text ?? ''} onChange={e => setText(e.target.value)} disabled={text === null} /></label>}
-      {item.kind === 'file' && <Preview name={item.name} src={src} />}
+      {textFile && (
+        <>
+          <div className="actions" style={{ marginTop: 0 }}>
+            <button type="button" className={`btn ${edit ? 'primary' : ''}`} onClick={() => setEdit(v => !v)}>{edit ? 'Nur ansehen' : 'Bearbeiten'}</button>
+            <span className="mut small">{isCsvExt(fe) ? 'Tabelle' : 'Text'} · {fmtSize(item.size)}</span>
+          </div>
+          {text === null ? <p className="mut small">Wird geladen …</p> : isCsvExt(fe) ? <CsvView key={item.id} text={text} setText={setText} edit={edit} /> : <TextView text={text} setText={setText} edit={edit} />}
+        </>
+      )}
+      {item.kind === 'file' && !textFile && <Preview name={item.name} src={src} copy={copy} />}
 
       {['password', 'app', 'wifi'].includes(item.kind) && item.history?.length > 0 && <History item={item} copy={copy} restore={s => set('secret', s)} />}
       <label>Tags (Komma-getrennt)<input value={f.tags} onChange={e => set('tags', e.target.value)} placeholder="arbeit, bank, privat" /></label>
@@ -269,8 +283,12 @@ function Totp({ secret, onChange, copy, big }: { secret: string; onChange: (v: s
   )
 }
 
-function Preview({ name, src }: { name: string; src: string }) {
+const Pdf = lazy(() => import('./Pdf'))
+
+function Preview({ name, src, copy }: { name: string; src: string; copy: (v: string, what: string) => void }) {
   const e = ext(name)
+  if (isPdfExt(e)) return <Suspense fallback={<p className="mut small">PDF wird geladen …</p>}><Pdf src={src} copy={copy} /></Suspense>
+  if (isTextExt(e) || isCsvExt(e)) return <p className="mut">Datei zu groß für die Anzeige im Tresor (über 5 MB). Zum Öffnen herunterladen.</p>
   if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg'].includes(e)) return <img className="preview" src={src} alt={name} />
   if (['mp4', 'webm'].includes(e)) return <video className="preview" controls src={src} />
   if (['mp3', 'ogg', 'wav'].includes(e)) return <audio className="preview" controls src={src} />
