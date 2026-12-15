@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import Icon from './Icon'
+import StickSetup from './StickSetup'
 import { api, fmtSize, getJson, strength, type Info, type Item } from './lib'
 
 export interface Prefs { theme: 'auto' | 'dark' | 'light'; idle: number; clip: number }
@@ -20,7 +21,8 @@ export function Meter({ pw }: { pw: string }) {
 
 type Mode = 'login' | 'create' | 'recover'
 
-export function Auth({ exists, legacy, onDone }: { exists: boolean; legacy: boolean; onDone: () => void }) {
+export function Auth({ exists, legacy, dir, onDone, onQuit }: { exists: boolean; legacy: boolean; dir: string; onDone: () => void; onQuit: () => void }) {
+  const [stick, setStick] = useState(false)
   const [mode, setMode] = useState<Mode>(exists ? 'login' : 'create')
   const [pw, setPw] = useState(''); const [pw2, setPw2] = useState(''); const [rk, setRk] = useState('')
   const [err, setErr] = useState(''); const [busy, setBusy] = useState(false)
@@ -45,6 +47,7 @@ export function Auth({ exists, legacy, onDone }: { exists: boolean; legacy: bool
   }
 
   if (recovery) return <RecoveryKey rk={recovery} onDone={onDone} />
+  if (stick) return <div className="auth"><div className="auth-card wide"><StickSetup onClose={() => setStick(false)} /></div></div>
   if (legacy) return (
     <div className="auth"><div className="auth-card">
       <Brand size={44} /><h1>Alter Tresor gefunden</h1>
@@ -63,6 +66,9 @@ export function Auth({ exists, legacy, onDone }: { exists: boolean; legacy: bool
           {mode === 'login' && 'Alles liegt komprimiert und verschlüsselt auf diesem Stick.'}
           {mode === 'recover' && 'Gib deinen Recovery-Key ein und lege ein neues Master-Passwort fest. Deine Daten bleiben erhalten.'}
         </p>
+        {mode === 'create' && (
+          <div className="notice"><Icon n="warn" s={16} /><span>Hier gibt es noch keinen Tresor. Hast du schon einen, starte das Programm von dem Ort, an dem er liegt (immer dieselbe Kopie auf dem Stick), sonst entsteht ein neuer, leerer Tresor.</span></div>
+        )}
         {mode === 'recover' && <input placeholder="Recovery-Key (64 Zeichen, mit oder ohne Bindestriche)" value={rk} onChange={e => setRk(e.target.value)} autoComplete="off" spellCheck={false} />}
         <input type="password" autoFocus placeholder={mode === 'recover' ? 'Neues Master-Passwort' : 'Master-Passwort'} value={pw} onChange={e => setPw(e.target.value)} autoComplete="off" />
         {mode !== 'login' && <>
@@ -74,6 +80,11 @@ export function Auth({ exists, legacy, onDone }: { exists: boolean; legacy: bool
         {exists && <button type="button" className="link" onClick={() => { setMode(mode === 'recover' ? 'login' : 'recover'); setErr('') }}>
           {mode === 'recover' ? 'Zurück zur Anmeldung' : 'Passwort vergessen? Recovery-Key nutzen'}</button>}
         <div className="foot"><Icon n="shield" s={14} /> XChaCha20-Poly1305 · Argon2id · quantenresistent</div>
+        <div className="foot path" title={dir}>Tresor: {dir}</div>
+        <div className="row" style={{ justifyContent: 'center' }}>
+          <button type="button" className="link" onClick={() => setStick(true)}>USB-Stick einrichten</button>
+          <button type="button" className="link" onClick={onQuit}>Beenden</button>
+        </div>
       </form>
     </div>
   )
@@ -103,7 +114,7 @@ function RecoveryKey({ rk, onDone }: { rk: string; onDone: () => void }) {
   )
 }
 
-export function Settings({ prefs, setPrefs, say }: { prefs: Prefs; setPrefs: (p: Prefs) => void; say: (m: string) => void }) {
+export function Settings({ prefs, setPrefs, say, dir }: { prefs: Prefs; setPrefs: (p: Prefs) => void; say: (m: string) => void; dir: string }) {
   const [info, setInfo] = useState<Info | null>(null)
   const [old, setOld] = useState(''); const [nw, setNw] = useState(''); const [nw2, setNw2] = useState(''); const [err, setErr] = useState('')
   useEffect(() => { getJson<Info>('/api/info').then(setInfo) }, [])
@@ -123,6 +134,7 @@ export function Settings({ prefs, setPrefs, say }: { prefs: Prefs; setPrefs: (p:
         <dl>
           <dt>Verfahren</dt><dd>{info?.cipher ?? '…'}</dd>
           <dt>Schlüsselableitung</dt><dd>{info?.kdf ?? '…'}</dd>
+          <dt>Tresor-Ordner</dt><dd className="mono" style={{ wordBreak: 'break-all' }}>{dir}</dd>
           <dt>Einträge</dt><dd>{info?.items ?? '…'}</dd>
           <dt>Dateien</dt><dd>{info ? `${fmtSize(info.orig)} → ${fmtSize(info.stored)} auf dem Stick${saved ? ` (−${saved} %)` : ''}` : '…'}</dd>
         </dl>
@@ -156,11 +168,6 @@ export function Settings({ prefs, setPrefs, say }: { prefs: Prefs; setPrefs: (p:
               {[10, 20, 30, 60, 120].map(s => <option key={s} value={s}>{s} Sek.</option>)}
             </select></label>
         </div>
-      </section>
-      <section className="card">
-        <h3><Icon n="upload" s={16} /> Neuen Stick einrichten</h3>
-        <p className="mut small">Im Terminal, von der Festplatte aus gestartet (nicht vom Stick): formatiert den Stick (exFAT) und installiert das Programm darauf. Zeigt vorher den Inhalt an und verlangt eine ausdrückliche Bestätigung.</p>
-        <pre>./usbvault-linux.com setup --list      # nur anzeigen{'\n'}./usbvault-linux.com setup --dry-run   # Trockenlauf{'\n'}./usbvault-linux.com setup</pre>
       </section>
     </div>
   )

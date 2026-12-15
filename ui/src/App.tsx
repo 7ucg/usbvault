@@ -2,17 +2,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Detail from './Detail'
 import Icon from './Icon'
 import Import from './Import'
+import StickSetup from './StickSetup'
 import { Audit, Auth, Brand, Settings, type Prefs } from './Screens'
-import { api, fmtSize, getJson, store, tagsOf, type Item, type Kind } from './lib'
+import { api, fmtSize, getJson, quitApp, store, tagsOf, type Item, type Kind } from './lib'
 
-type View = 'all' | 'fav' | Kind | 'audit' | 'settings' | 'import' | `tag:${string}`
+type View = 'all' | 'fav' | Kind | 'audit' | 'settings' | 'import' | 'stick' | `tag:${string}`
 const KIND_ICON: Record<Kind, string> = { password: 'key', text: 'note', file: 'file' }
 const NAV: [View, string, string][] = [
   ['all', 'Alle Einträge', 'all'], ['fav', 'Favoriten', 'star'], ['password', 'Passwörter', 'key'], ['text', 'Notizen', 'note'], ['file', 'Dateien', 'file'],
 ]
 
 export default function App() {
-  const [phase, setPhase] = useState<'boot' | 'auth' | 'app'>('boot')
+  const [phase, setPhase] = useState<'boot' | 'auth' | 'app' | 'bye'>('boot')
+  const [dir, setDir] = useState('')
   const [exists, setExists] = useState(true)
   const [legacy, setLegacy] = useState(false)
   const [prefs, setPrefsState] = useState<Prefs>(() => store.get('prefs', { theme: 'auto', idle: 10, clip: 30 }))
@@ -24,14 +26,16 @@ export default function App() {
   }, [prefs.theme])
 
   useEffect(() => {
-    fetch('/api/state').then(r => r.json()).then(s => { setExists(s.exists); setLegacy(s.legacy); setPhase(s.unlocked ? 'app' : 'auth') })
+    fetch('/api/state').then(r => r.json()).then(s => { setExists(s.exists); setLegacy(s.legacy); setDir(s.dir ?? ''); setPhase(s.unlocked ? 'app' : 'auth') })
   }, [])
 
+  const quit = async () => { await quitApp(); setPhase('bye') }
   if (phase === 'boot') return null
-  return phase === 'auth' ? <Auth exists={exists} legacy={legacy} onDone={() => setPhase('app')} /> : <Vault prefs={prefs} setPrefs={setPrefs} />
+  if (phase === 'bye') return <div className="auth"><div className="auth-card"><Brand size={44} /><h1>USB Vault beendet</h1><p className="mut">Du kannst dieses Browser-Tab jetzt schließen. Zum Weiterarbeiten starte das Programm erneut.</p></div></div>
+  return phase === 'auth' ? <Auth exists={exists} legacy={legacy} dir={dir} onDone={() => setPhase('app')} onQuit={quit} /> : <Vault prefs={prefs} setPrefs={setPrefs} dir={dir} onQuit={quit} />
 }
 
-function Vault({ prefs, setPrefs }: { prefs: Prefs; setPrefs: (p: Prefs) => void }) {
+function Vault({ prefs, setPrefs, dir, onQuit }: { prefs: Prefs; setPrefs: (p: Prefs) => void; dir: string; onQuit: () => void }) {
   const [items, setItems] = useState<Item[]>([])
   const [view, setView] = useState<View>('all')
   const [sel, setSel] = useState<string | null>(null)
@@ -77,7 +81,7 @@ function Vault({ prefs, setPrefs }: { prefs: Prefs; setPrefs: (p: Prefs) => void
 
   async function create(it: Partial<Item>) {
     const made: Item = await (await api('POST', '/api/item', JSON.stringify(it))).json()
-    await load(); setView(v => (v === 'audit' || v === 'settings' || v === 'import' ? 'all' : v)); setSel(made.id)
+    await load(); setView(v => (v === 'audit' || v === 'settings' || v === 'import' || v === 'stick' ? 'all' : v)); setSel(made.id)
   }
   async function upload(files: FileList | File[]) {
     let last = ''
@@ -85,7 +89,7 @@ function Vault({ prefs, setPrefs }: { prefs: Prefs; setPrefs: (p: Prefs) => void
       const it: Item = await (await api('POST', '/api/item', JSON.stringify({ kind: 'file', name: f.name }))).json()
       await api('PUT', `/api/blob/${it.id}`, f); last = it.id
     }
-    await load(); if (last) { setSel(last); setView(v => (v === 'audit' || v === 'settings' || v === 'import' ? 'all' : v)) }
+    await load(); if (last) { setSel(last); setView(v => (v === 'audit' || v === 'settings' || v === 'import' || v === 'stick' ? 'all' : v)) }
     say('Verschlüsselt gespeichert')
   }
 
@@ -104,8 +108,8 @@ function Vault({ prefs, setPrefs }: { prefs: Prefs; setPrefs: (p: Prefs) => void
       .sort((a, b) => Number(b.fav) - Number(a.fav) || a.name.localeCompare(b.name, 'de'))
   }, [items, q, view])
   const cur = items.find(i => i.id === sel) ?? null
-  const wide = view === 'audit' || view === 'settings' || view === 'import'
-  const go = (v: View) => { setView(v); if (v !== 'audit' && v !== 'settings' && v !== 'import') setSel(null) }
+  const wide = view === 'audit' || view === 'settings' || view === 'import' || view === 'stick'
+  const go = (v: View) => { setView(v); if (v !== 'audit' && v !== 'settings' && v !== 'import' && v !== 'stick') setSel(null) }
 
   return (
     <div className={`shell ${sel && !wide ? 'has-sel' : ''}`}
@@ -129,16 +133,19 @@ function Vault({ prefs, setPrefs }: { prefs: Prefs; setPrefs: (p: Prefs) => void
           ))}
         </div>
         <div className="navfoot">
+          <button className={`nav ${view === 'stick' ? 'on' : ''}`} onClick={() => go('stick')}><Icon n="upload" s={17} /><span>Stick einrichten</span></button>
           <button className={`nav ${view === 'import' ? 'on' : ''}`} onClick={() => go('import')}><Icon n="download" s={17} /><span>Importieren</span></button>
           <button className={`nav ${view === 'audit' ? 'on' : ''}`} onClick={() => go('audit')}><Icon n="shield" s={17} /><span>Sicherheitscheck</span></button>
           <button className={`nav ${view === 'settings' ? 'on' : ''}`} onClick={() => go('settings')}><Icon n="gear" s={17} /><span>Einstellungen</span></button>
           <button className="nav lockbtn" onClick={lock}><Icon n="lock" s={17} /><span>Sperren</span></button>
+          <button className="nav lockbtn" onClick={async () => { await api('POST', '/api/lock').catch(() => {}); onQuit() }}><Icon n="power" s={17} /><span>Beenden</span></button>
         </div>
       </nav>
 
       {view === 'audit' && <Audit items={items} open={id => { setView('all'); setSel(id) }} />}
       {view === 'import' && <Import items={items} reload={load} say={say} openAudit={() => setView('audit')} />}
-      {view === 'settings' && <Settings prefs={prefs} setPrefs={setPrefs} say={say} />}
+      {view === 'stick' && <div className="panel scroll"><h2>USB-Stick einrichten</h2><section className="card"><StickSetup /></section></div>}
+      {view === 'settings' && <Settings prefs={prefs} setPrefs={setPrefs} say={say} dir={dir} />}
 
       {!wide && <>
         <section className="listcol" aria-label="Einträge">

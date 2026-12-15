@@ -1,30 +1,36 @@
-// `usbvault setup`: USB-Stick (nur Linux) neu aufsetzen: GPT + exFAT (Label USBVAULT), Programm nach usbvault/ kopieren.
+// USB-Stick einrichten (nur Linux), bedient aus der GUI: GPT + exFAT (Label USBVAULT), Programm nach usbvault/ kopieren.
 // Der Tresor selbst entsteht beim ersten Start; seine Verschlüsselung ist plattformunabhängig (kein LUKS nötig).
-// Sicherheitsnetz: nur Disks mit TRAN=usb, nie wenn System-Mounts darauf liegen, Eingabe von Gerätepfad + FORMATIEREN.
+// Sicherheitsnetz: nur Disks mit TRAN=usb, nie wenn System-Mounts darauf liegen, nie der Stick, von dem das Programm läuft,
+// Formatieren braucht das polkit-Passwort-Fenster des Systems (pkexec) plus die Bestätigung in der GUI.
+use serde::Serialize;
 use serde_json::Value;
-use std::{
-    fs,
-    io::{self, Write},
-    path::PathBuf,
-    process::Command,
-};
+use std::{fs, path::PathBuf, process::Command};
 
-#[derive(Debug, PartialEq)]
-struct Disk {
-    path: String,
-    size: u64,
-    model: String,
-    parts: Vec<(String, String, Vec<String>)>, // (Pfad, Label, Mountpoints)
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Part {
+    pub path: String,
+    pub label: String,
+    pub mounts: Vec<String>,
 }
 
-impl Disk {
-    fn mounts(&self) -> Vec<&String> {
-        self.parts.iter().flat_map(|p| &p.2).collect()
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Stick {
+    pub path: String,
+    pub size: u64,
+    pub model: String,
+    pub parts: Vec<Part>,
+    pub contents: Vec<String>, // Ausschnitt der Dateien, die beim Formatieren verloren gehen
+    pub is_self: bool,         // Programm läuft von diesem Stick
+}
+
+impl Stick {
+    fn mounts(&self) -> impl Iterator<Item = &String> {
+        self.parts.iter().flat_map(|p| &p.mounts)
     }
 }
 
 /// Wertet `lsblk -J -b -o NAME,PATH,SIZE,TRAN,MODEL,TYPE,LABEL,MOUNTPOINTS` aus. System-Disks fallen heraus.
-fn parse_lsblk(j: &Value) -> Vec<Disk> {
+fn parse_lsblk(j: &Value) -> Vec<Stick> {
     let system = [
         "/",
         "/boot",
@@ -50,28 +56,41 @@ fn parse_lsblk(j: &Value) -> Vec<Disk> {
             continue;
         }
         let kids: Vec<&Value> = d["children"].as_array().into_iter().flatten().collect();
-        let mut parts: Vec<_> = kids
+        let mut parts: Vec<Part> = kids
             .iter()
-            .map(|c| (s(c, "path"), s(c, "label"), mounts(c)))
+            .map(|c| Part {
+                path: s(c, "path"),
+                label: s(c, "label"),
+                mounts: mounts(c),
+            })
             .collect();
         if kids.is_empty() {
-            parts.push((s(d, "path"), s(d, "label"), mounts(d))); // Stick ohne Partitionstabelle
+            parts.push(Part {
+                path: s(d, "path"),
+                label: s(d, "label"),
+                mounts: mounts(d),
+            }); // Stick ohne Partitionstabelle
         }
-        let disk = Disk {
+        let stick = Stick {
             path: s(d, "path"),
             size: d["size"].as_u64().unwrap_or(0),
             model: s(d, "model"),
             parts,
+            contents: vec![],
+            is_self: false,
         };
-        if disk.mounts().iter().any(|m| system.contains(&m.as_str())) {
+        if stick.mounts().any(|m| system.contains(&m.as_str())) {
             continue;
         }
-        out.push(disk);
+        out.push(stick);
     }
     out
 }
 
-fn list_usb() -> Result<Vec<Disk>, String> {
+pub fn sticks() -> Result<Vec<Stick>, String> {
+    if !cfg!(target_os = "linux") {
+        return Err("Die Stick-Einrichtung gibt es bisher nur unter Linux.".into());
+    }
     let o = Command::new("lsblk")
         .args([
             "-J",
@@ -83,19 +102,46 @@ fn list_usb() -> Result<Vec<Disk>, String> {
         .map_err(|e| format!("lsblk fehlt: {e}"))?;
     let j: Value =
         serde_json::from_slice(&o.stdout).map_err(|e| format!("lsblk-Ausgabe unlesbar: {e}"))?;
-    Ok(parse_lsblk(&j))
+    let me = std::env::current_exe().unwrap_or_default();
+    let mut list = parse_lsblk(&j);
+    for st in &mut list {
+        let mounts: Vec<String> = st.mounts().cloned().collect();
+        st.is_self = mounts.iter().any(|m| me.starts_with(m));
+        st.contents = mounts
+            .iter()
+            .flat_map(|m| fs::read_dir(m).into_iter().flatten().flatten())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.starts_with(".Trash"))
+            .take(12)
+            .collect();
+    }
+    Ok(list)
 }
 
-fn gb(b: u64) -> String {
-    format!("{:.1} GB", b as f64 / 1e9)
-}
-
-fn ask(q: &str) -> String {
-    print!("{q}");
-    let _ = io::stdout().flush();
-    let mut s = String::new();
-    let _ = io::stdin().read_line(&mut s);
-    s.trim().to_string()
+/// Programme, die Dateien/Ordner unter `mounts` offen halten (Arbeitsordner, Programmdatei, offene Dateien). Nur Linux (/proc).
+fn busy_by(mounts: &[String]) -> Vec<String> {
+    let under = |p: PathBuf| mounts.iter().any(|m| p.starts_with(m));
+    let mut out = vec![];
+    for e in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let p = e.path();
+        let hit = ["cwd", "exe"]
+            .iter()
+            .any(|l| fs::read_link(p.join(l)).is_ok_and(&under))
+            || fs::read_dir(p.join("fd"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|f| fs::read_link(f.path()).is_ok_and(&under));
+        if hit {
+            let comm = fs::read_to_string(p.join("comm")).unwrap_or_default();
+            out.push(format!("{} (PID {name})", comm.trim()));
+        }
+    }
+    out
 }
 
 fn partition_of(dev: &str) -> String {
@@ -106,8 +152,12 @@ fn partition_of(dev: &str) -> String {
     }
 }
 
-fn run_cmd(dry: bool, prog: &str, args: &[&str]) -> Result<String, String> {
-    println!("  $ {prog} {}", args.join(" "));
+fn run_cmd(log: &mut Vec<String>, dry: bool, prog: &str, args: &[&str]) -> Result<String, String> {
+    let shown: Vec<&str> = args
+        .iter()
+        .map(|a| if a.contains('\n') { "<script>" } else { *a })
+        .collect();
+    log.push(format!("{prog} {}", shown.join(" ")));
     if dry {
         return Ok(String::new());
     }
@@ -132,57 +182,17 @@ udevadm settle
 for i in $(seq 1 20); do [ -b "$PART" ] && break; sleep 0.5; done
 mkfs.exfat -L USBVAULT "$PART""#;
 
-pub fn run(args: &[String]) {
-    if !cfg!(target_os = "linux") {
-        println!(
-            "Setup ist bisher nur unter Linux umgesetzt.\nWindows: Stick im Explorer rechtsklicken → Formatieren → exFAT, dann Ordner 'usbvault' mit usbvault.exe darauf kopieren."
-        );
-        return;
+/// Formatiert den Stick `dev` (exFAT, GPT) und installiert das Programm. `dry` führt nichts aus, sondern protokolliert nur.
+pub fn format_install(dev: &str, dry: bool) -> Result<Vec<String>, String> {
+    let list = sticks()?;
+    let d = list
+        .iter()
+        .find(|s| s.path == dev)
+        .ok_or("Das ist kein erkannter USB-Stick (oder ein System-Laufwerk).")?;
+    if d.is_self {
+        return Err("Das Programm läuft von diesem Stick selbst. Kopiere es auf die Festplatte, starte es dort und richte den Stick dann ein.".into());
     }
-    let (dry, list_only) = (
-        args.iter().any(|a| a == "--dry-run"),
-        args.iter().any(|a| a == "--list"),
-    );
-    if let Err(e) = run_linux(dry, list_only) {
-        eprintln!("Abbruch: {e}");
-        std::process::exit(1);
-    }
-}
-
-fn run_linux(dry: bool, list_only: bool) -> Result<(), String> {
-    let disks = list_usb()?;
-    if disks.is_empty() {
-        return Err("kein USB-Stick gefunden".into());
-    }
-    println!("Gefundene USB-Sticks:\n");
-    for (i, d) in disks.iter().enumerate() {
-        println!("  [{}] {}  {}  {}", i + 1, d.path, gb(d.size), d.model);
-        for (p, label, m) in &d.parts {
-            println!("      {p}  \"{label}\"  {}", m.join(", "));
-            for mp in m {
-                let names: Vec<String> = fs::read_dir(mp)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .take(12)
-                    .collect();
-                println!(
-                    "        Inhalt: {}",
-                    if names.is_empty() {
-                        "(leer)".into()
-                    } else {
-                        names.join(", ")
-                    }
-                );
-            }
-        }
-    }
-    if list_only {
-        return Ok(());
-    }
-
-    // Programm vorab in den RAM lesen: so darf der Stick, auf dem es evtl. liegt, gelöscht werden
+    // Programm vorab in den RAM lesen
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut payload: Vec<(&str, Vec<u8>)> = vec![(
         "usbvault-linux.com",
@@ -192,51 +202,28 @@ fn run_linux(dry: bool, list_only: bool) -> Result<(), String> {
         payload.push(("usbvault.exe", exe));
     }
 
-    println!(
-        "\nACHTUNG: Beim Formatieren wird der gesamte Stick GELÖSCHT. Das lässt sich nicht rückgängig machen."
-    );
-    let n: usize = ask("Nummer des Sticks (Enter = abbrechen): ")
-        .parse()
-        .unwrap_or(0);
-    let d = n
-        .checked_sub(1)
-        .and_then(|i| disks.get(i))
-        .ok_or("abgebrochen")?;
-    // Läuft das Programm vom Stick selbst, ließe er sich nicht aushängen
-    if d.mounts().iter().any(|m| me.starts_with(m.as_str())) {
-        return Err("Programm läuft vom Stick selbst. Starte 'setup' von der Festplatte (Kopie des Programms im Home-Ordner).".into());
-    }
-    if ask(&format!(
-        "Zur Bestätigung den Gerätepfad eintippen ({}): ",
-        d.path
-    )) != d.path
-    {
-        return Err("Gerätepfad stimmt nicht – abgebrochen".into());
-    }
-    if ask("Zum Löschen und Formatieren FORMATIEREN eintippen: ") != "FORMATIEREN" {
-        return Err("abgebrochen".into());
-    }
-
-    println!(
-        "\n{}",
-        if dry {
-            "Trockenlauf (nichts wird verändert):"
-        } else {
-            "Los geht's:"
-        }
-    );
-    for (p, _, m) in &d.parts {
-        if !m.is_empty() {
-            run_cmd(dry, "udisksctl", &["unmount", "-b", p])?;
+    let mut log = vec![];
+    for p in d.parts.iter().filter(|p| !p.mounts.is_empty()) {
+        if let Err(e) = run_cmd(&mut log, dry, "udisksctl", &["unmount", "-b", &p.path]) {
+            let busy = busy_by(&p.mounts);
+            return Err(if busy.is_empty() {
+                e
+            } else {
+                format!(
+                    "Der Stick wird noch benutzt von: {}. Beende diese Programme und versuche es erneut. Es wurde nichts verändert.",
+                    busy.join(", ")
+                )
+            });
         }
     }
     let part = partition_of(&d.path);
     run_cmd(
+        &mut log,
         dry,
         "pkexec",
         &["sh", "-c", FORMAT_SCRIPT, "sh", &d.path, &part],
     )?;
-    let out = run_cmd(dry, "udisksctl", &["mount", "-b", &part])?;
+    let out = run_cmd(&mut log, dry, "udisksctl", &["mount", "-b", &part])?;
     let mnt = if dry {
         PathBuf::from("/run/media/<user>/USBVAULT")
     } else {
@@ -249,7 +236,7 @@ fn run_linux(dry: bool, list_only: bool) -> Result<(), String> {
         )
     };
     let target = mnt.join("usbvault");
-    println!("  Programm nach {} kopieren", target.display());
+    log.push(format!("Programm nach {} kopieren", target.display()));
     if !dry {
         fs::create_dir_all(&target).map_err(|e| e.to_string())?;
         for (name, bytes) in &payload {
@@ -257,11 +244,8 @@ fn run_linux(dry: bool, list_only: bool) -> Result<(), String> {
         }
         let _ = Command::new("sync").status();
     }
-    println!(
-        "\nFertig. Starte {}/usbvault-linux.com – beim ersten Start legst du dein Master-Passwort fest und erhältst deinen Recovery-Key.",
-        target.display()
-    );
-    Ok(())
+    log.push(format!("Fertig: {}", target.display()));
+    Ok(log)
 }
 
 #[cfg(test)]
@@ -284,12 +268,23 @@ mod tests {
             (d[0].path.as_str(), d[0].model.as_str()),
             ("/dev/sdc", "Stick")
         );
-        assert_eq!(d[0].parts[0].2, vec!["/run/media/u/Baron"]);
+        assert_eq!(d[0].parts[0].mounts, vec!["/run/media/u/Baron"]);
     }
 
     #[test]
     fn partition_names() {
         assert_eq!(partition_of("/dev/sdc"), "/dev/sdc1");
         assert_eq!(partition_of("/dev/mmcblk0"), "/dev/mmcblk0p1");
+    }
+
+    #[test]
+    fn busy_detection_finds_own_process() {
+        // Dieser Testprozess hat den Arbeitsordner offen → muss als Blockierer auftauchen
+        let cwd = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(!busy_by(&[cwd]).is_empty());
+        assert!(busy_by(&["/nicht/vorhanden/xyz".into()]).is_empty());
     }
 }

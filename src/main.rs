@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 // usbvault: portabler, verschlüsselter Tresor (Passwörter, Texte, Bilder, beliebige Dateien/ZIPs).
 // Läuft als lokaler Webserver auf 127.0.0.1, Daten liegen komprimiert + verschlüsselt in ./vault neben dem Programm.
 //
@@ -80,6 +81,7 @@ struct St {
     token: String,
     items: Vec<Item>,
     port: u16,
+    quit: bool,
 }
 
 fn rand_bytes<const N: usize>() -> [u8; N] {
@@ -436,6 +438,8 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                 "exists": hdr_name(&st.dir).exists(),
                 "legacy": st.dir.join("salt").exists() && !hdr_name(&st.dir).exists(),
                 "unlocked": session(st, rq),
+                "dir": st.dir.display().to_string(),
+                "port": st.port,
             }));
         }
         (Method::Post, ["api", "unlock"]) => {
@@ -464,6 +468,41 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                 return text(403, "Recovery-Key ungültig");
             }
             return start_session(st, text(200, "ok"));
+        }
+        _ => {}
+    }
+
+    match (&method, parts.as_slice()) {
+        (Method::Post, ["api", "quit"]) => {
+            st.quit = true; // Antwort geht noch raus, dann beendet sich die Schleife
+            return text(200, "ok");
+        }
+        (Method::Get, ["api", "setup", "sticks"]) => {
+            return match setup::sticks() {
+                Ok(list) => json(&serde_json::json!({ "linux": true, "sticks": list })),
+                Err(e) => json(
+                    &serde_json::json!({ "linux": cfg!(target_os = "linux"), "sticks": [], "error": e }),
+                ),
+            };
+        }
+        (Method::Post, ["api", "setup", "format"]) => {
+            #[derive(Deserialize)]
+            struct Req {
+                dev: String,
+                confirm: String,
+                #[serde(default)]
+                dry: bool,
+            }
+            let Ok(r) = serde_json::from_slice::<Req>(&body(rq)) else {
+                return text(400, "json");
+            };
+            if r.confirm != "FORMATIEREN" {
+                return text(400, "Bestätigung fehlt");
+            }
+            return match setup::format_install(&r.dev, r.dry) {
+                Ok(log) => json(&serde_json::json!({ "log": log })),
+                Err(e) => text(409, &e),
+            };
         }
         _ => {}
     }
@@ -606,6 +645,44 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
     }
 }
 
+const PORT: u16 = 47831; // fester Port: gleicher Browser-Ursprung, Einstellungen bleiben erhalten
+
+fn log(msg: &str) {
+    let _ = writeln!(std::io::stdout(), "{msg}"); // ohne Konsole (Windows-GUI) still ignoriert
+}
+
+fn open_browser(port: u16) {
+    let url = format!("http://127.0.0.1:{port}/");
+    let _ = if cfg!(windows) {
+        Command::new("cmd").args(["/c", "start", "", &url]).spawn()
+    } else if cfg!(target_os = "macos") {
+        Command::new("open").arg(&url).spawn()
+    } else {
+        Command::new("xdg-open").arg(&url).spawn()
+    };
+}
+
+/// Fragt eine eventuell schon laufende Instanz auf `port` nach ihrem Tresor-Ordner.
+fn probe(port: u16) -> Option<String> {
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+    let mut s = TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(500),
+    )
+    .ok()?;
+    s.set_read_timeout(Some(Duration::from_millis(1500))).ok()?;
+    write!(
+        s,
+        "GET /api/state HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+    )
+    .ok()?;
+    let mut buf = String::new();
+    s.read_to_string(&mut buf).ok()?;
+    let j: serde_json::Value = serde_json::from_str(buf.split("\r\n\r\n").nth(1)?).ok()?;
+    j["dir"].as_str().map(String::from)
+}
+
 fn serve() {
     let dir = std::env::var("USBVAULT_DIR")
         .map(PathBuf::from)
@@ -615,42 +692,42 @@ fn serve() {
                 .and_then(|p| p.parent().map(|d| d.join("vault")))
                 .unwrap_or_else(|| "vault".into())
         });
-    let server = Server::http("127.0.0.1:0").expect("kein Port");
-    let port = server.server_addr().to_ip().unwrap().port();
-    let url = format!("http://127.0.0.1:{port}/");
-    println!(
-        "usbvault läuft: {url}\nTresor: {}\nBeenden: Strg+C",
-        dir.display()
-    );
-    let _ = if cfg!(windows) {
-        Command::new("cmd").args(["/c", "start", "", &url]).spawn()
-    } else if cfg!(target_os = "macos") {
-        Command::new("open").arg(&url).spawn()
-    } else {
-        Command::new("xdg-open").arg(&url).spawn()
+    let server = match Server::http(("127.0.0.1", PORT)) {
+        Ok(s) => s,
+        Err(_) => {
+            // Läuft derselbe Tresor schon? Dann nur das Browserfenster dorthin öffnen statt eine zweite Instanz zu starten.
+            if probe(PORT).as_deref() == Some(dir.display().to_string().as_str()) {
+                open_browser(PORT);
+                return;
+            }
+            Server::http("127.0.0.1:0").expect("kein Port") // Port belegt (z. B. andere Kopie): eigener Zufallsport
+        }
     };
+    let port = server.server_addr().to_ip().unwrap().port();
+    log(&format!(
+        "usbvault läuft: http://127.0.0.1:{port}/\nTresor: {}",
+        dir.display()
+    ));
+    open_browser(port);
     let mut st = St {
         dir,
         key: None,
         token: String::new(),
         items: vec![],
         port,
+        quit: false,
     };
     for mut rq in server.incoming_requests() {
         let r = handle(&mut st, &mut rq);
         let _ = rq.respond(r);
+        if st.quit {
+            break;
+        }
     }
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    match args.get(1).map(String::as_str) {
-        Some("setup") => setup::run(&args[2..]),
-        Some("-h" | "--help") => println!(
-            "usbvault            Tresor starten\nusbvault setup      USB-Stick formatieren (exFAT) und Programm darauf installieren\nusbvault setup --list      nur USB-Sticks anzeigen\nusbvault setup --dry-run   alles zeigen, nichts ändern"
-        ),
-        _ => serve(),
-    }
+    serve()
 }
 
 #[cfg(test)]
@@ -664,6 +741,7 @@ mod tests {
             token: String::new(),
             items: vec![],
             port: 0,
+            quit: false,
         }
     }
     fn tmp() -> PathBuf {

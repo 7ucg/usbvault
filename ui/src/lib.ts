@@ -65,3 +65,5 @@ export async function totpCode(input: string): Promise<string | null> {
   const n = ((h[o] & 0x7f) << 24) | (h[o + 1] << 16) | (h[o + 2] << 8) | h[o + 3]
   return String(n % 1_000_000).padStart(6, '0')
 }
+
+export async function quitApp() { await fetch('/api/quit', { method: 'POST' }).catch(() => {}) }
