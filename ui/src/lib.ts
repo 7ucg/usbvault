@@ -47,26 +47,7 @@ export function strength(p: string) {
     : { score, label: 'stark', color: 'var(--ok)' }
 }
 
-// ---- TOTP (RFC 6238, HMAC-SHA1, 6 Stellen, 30 s) mit WebCrypto ----
-const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
-function b32decode(s: string) {
-  const bits = [...s.toUpperCase().replace(/[^A-Z2-7]/g, '')].map(c => B32.indexOf(c).toString(2).padStart(5, '0')).join('')
-  const out: number[] = []
-  for (let i = 0; i + 8 <= bits.length; i += 8) out.push(parseInt(bits.slice(i, i + 8), 2))
-  return new Uint8Array(out)
-}
-export async function totpCode(input: string): Promise<string | null> {
-  const m = /secret=([^&]+)/i.exec(input) // auch otpauth://-Links
-  const key = b32decode(m ? m[1] : input)
-  if (!key.length) return null
-  const buf = new ArrayBuffer(8)
-  new DataView(buf).setBigUint64(0, BigInt(Math.floor(Date.now() / 30000)))
-  const k = await crypto.subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-1' }, false, ['sign'])
-  const h = new Uint8Array(await crypto.subtle.sign('HMAC', k, buf))
-  const o = h[19] & 15
-  const n = ((h[o] & 0x7f) << 24) | (h[o + 1] << 16) | (h[o + 2] << 8) | h[o + 3]
-  return String(n % 1_000_000).padStart(6, '0')
-}
+export { totpCode, parseOtp } from './totp'
 
 export async function quitApp() { await fetch('/api/quit', { method: 'POST', headers: { 'X-Usbvault': '1' } }).catch(() => {}) }
 

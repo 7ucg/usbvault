@@ -1,6 +1,7 @@
 // Export im Format von Bitwarden ("JSON (unverschlüsselt)"): kann in Bitwarden und viele andere Programme wieder importiert werden.
 // ACHTUNG: Die Datei enthält alles im Klartext. Reine Funktion; das Herunterladen übernimmt die Oberfläche.
 import type { Item } from './lib'
+import { makeOtpauth, parseOtp } from './totp.ts'
 
 const uuid = () => crypto.randomUUID()
 
@@ -27,3 +28,19 @@ export function toBitwarden(items: Item[], content: Record<string, string>) {
   }
   return { data: { encrypted: false, folders, items: out }, skipped }
 }
+
+/** otpauth-/steam-Link eines Eintrags; ein nacktes Base32-Secret wird zum vollständigen otpauth-Link. null = kein 2FA. */
+export function otpUri(i: Item): string | null {
+  const t = i.totp.trim()
+  if (!t || !parseOtp(t)) return null
+  return /^(otpauth|steam):\/\//i.test(t) ? t : makeOtpauth({ issuer: i.name, account: i.user, secret: t })
+}
+
+/** Bitwarden-Authenticator-JSON: nur Einträge mit 2FA-Secret, als otpauth-Links. */
+export function toAuthenticator(items: Item[]) {
+  const out = items.flatMap(i => { const uri = otpUri(i); return uri ? [{ favorite: i.fav, id: crypto.randomUUID(), login: { totp: uri, username: i.user || null }, name: i.name, type: 1 }] : [] })
+  return { encrypted: false, items: out }
+}
+
+/** Reine Liste aller otpauth-/steam-Links, eine pro Zeile (für andere Authenticator-Apps). */
+export const toOtpLines = (items: Item[]) => items.map(otpUri).filter(Boolean).join('\n') + '\n'

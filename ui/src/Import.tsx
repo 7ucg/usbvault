@@ -1,13 +1,13 @@
 import { useMemo, useRef, useState } from 'react'
 import Icon from './Icon'
 import { dupKey, parseImport, type Imp } from './importers'
-import { toBitwarden } from './exporters'
+import { toAuthenticator, toBitwarden, toOtpLines } from './exporters'
 import { api, type Item } from './lib'
 
 interface Loaded { file: string; source: string; items: Imp[]; warnings: string[] }
 
 const SOURCES = ['Bitwarden (JSON, CSV)', 'Google Passwort-Manager / Chrome / Edge (CSV)', 'Firefox (CSV)', 'LastPass (CSV)', '1Password (CSV)',
-  'KeePass / KeePassXC (CSV, XML)', 'Proton Pass (CSV)', 'Dashlane (CSV)', 'WireGuard (.conf)', 'OpenVPN (.ovpn)', 'Passkeys aus Bitwarden-JSON', 'andere CSV- und JSON-Listen']
+  'KeePass / KeePassXC (CSV, XML)', 'Proton Pass (CSV)', 'Dashlane (CSV)', 'Bitwarden Authenticator (JSON, CSV)', 'Aegis (JSON)', '2FAS (.2fas)', 'Raivo (JSON)', 'Google Authenticator (Migrations-Link)', 'otpauth-Listen', 'WireGuard (.conf)', 'OpenVPN (.ovpn)', 'Passkeys aus Bitwarden-JSON', 'andere CSV- und JSON-Listen']
 
 export default function Import({ items, reload, say, openAudit }: { items: Item[]; reload: () => Promise<void>; say: (m: string) => void; openAudit: () => void }) {
   const [loaded, setLoaded] = useState<Loaded[]>([])
@@ -82,8 +82,9 @@ export default function Import({ items, reload, say, openAudit }: { items: Item[
         </div>
         <p className="mut small">Die Datei wird nur hier im Browser gelesen und direkt verschlüsselt im Tresor gespeichert. Sie wird nirgendwohin gesendet.</p>
         <div className="chips">{SOURCES.map(s => <span key={s} className="chip">{s}</span>)}</div>
-        <p className="mut small">Nicht lesbar: verschlüsselte Exporte (z. B. Bitwarden „verschlüsselt“), <code>.kdbx</code>, <code>.1pux</code>. Exportiere dort stattdessen als CSV oder JSON (unverschlüsselt) bzw. KeePass als XML.</p>
+        <p className="mut small">Nicht lesbar: verschlüsselte Exporte (Bitwarden, Aegis, passwortgeschützte 2FAS-Backups), <code>.kdbx</code>, <code>.1pux</code>. Ein Google-Authenticator-QR-Code muss als Text-Link (<code>otpauth-migration://…</code>) vorliegen, Bilder werden nicht gelesen. Exportiere dort stattdessen als CSV oder JSON (unverschlüsselt) bzw. KeePass als XML.</p>
       </section>
+      <BwConnect add={l => { setLoaded(x => [...x, l]); setDone(null) }} say={say} />
 
       {loaded.map((l, i) => (
         <section className="card" key={i}>
@@ -126,31 +127,93 @@ export default function Import({ items, reload, say, openAudit }: { items: Item[
   )
 }
 
-/** Export im Bitwarden-JSON-Format (unverschlüsselt) – der Weg zurück zu Bitwarden und anderen Programmen. */
+/** Export für Bitwarden und andere Programme (alle Formate unverschlüsselt, daher mit Bestätigung). */
 function Export({ items, say }: { items: Item[]; say: (m: string) => void }) {
   const [ok, setOk] = useState(false)
   const [busy, setBusy] = useState(false)
-  async function run() {
+  const day = new Date().toISOString().slice(0, 10)
+  function save(name: string, text: string, type: string) {
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click()
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000)
+  }
+  async function run(kind: 'bitwarden' | 'authenticator' | 'lines') {
     setBusy(true)
     try {
-      const content: Record<string, string> = {}
-      for (const i of items.filter(x => x.kind === 'text' || x.kind === 'vpn')) content[i.id] = await (await api('GET', `/api/blob/${i.id}`)).text()
-      const { data, skipped } = toBitwarden(items, content)
-      const a = document.createElement('a')
-      a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }))
-      a.download = `usbvault-bitwarden-${new Date().toISOString().slice(0, 10)}.json`; a.click()
-      setTimeout(() => URL.revokeObjectURL(a.href), 5000)
-      say(`${data.items.length} Einträge exportiert${skipped ? `, ${skipped} Dateien nicht enthalten` : ''}`)
+      if (kind === 'bitwarden') {
+        const content: Record<string, string> = {}
+        for (const i of items.filter(x => x.kind === 'text' || x.kind === 'vpn')) content[i.id] = await (await api('GET', `/api/blob/${i.id}`)).text()
+        const { data, skipped } = toBitwarden(items, content)
+        save(`usbvault-bitwarden-${day}.json`, JSON.stringify(data, null, 2), 'application/json')
+        say(`${data.items.length} Einträge exportiert${skipped ? `, ${skipped} Dateien nicht enthalten` : ''}`)
+      } else if (kind === 'authenticator') {
+        const data = toAuthenticator(items)
+        save(`usbvault-authenticator-${day}.json`, JSON.stringify(data, null, 2), 'application/json')
+        say(`${data.items.length} Authenticator-Einträge exportiert`)
+      } else {
+        const text = toOtpLines(items)
+        save(`usbvault-otpauth-${day}.txt`, text, 'text/plain')
+        say(`${text.trim().split('\n').filter(Boolean).length} otpauth-Links exportiert`)
+      }
     } catch (e) { say('Export fehlgeschlagen: ' + (e as Error).message) }
     setBusy(false); setOk(false)
   }
+  const off = !ok || busy || items.length === 0
   return (
     <section className="card">
-      <h3><Icon n="upload" s={16} /> Export für Bitwarden</h3>
-      <p className="mut small">Erzeugt eine Bitwarden-JSON-Datei (Logins, Authenticator, Passkeys, Notizen, VPN-Konfigurationen). Import in Bitwarden: Tresor → Werkzeuge → Tresor importieren → „Bitwarden (json)“. Dateien aus dem Tresor sind nicht enthalten. Eine direkte Synchronisation mit dem Bitwarden-Server gibt es nicht, der Tresor bleibt offline.</p>
-      <div className="notice bad"><Icon n="warn" s={16} /><span><b>Die Exportdatei ist NICHT verschlüsselt</b> und enthält alle Passwörter im Klartext. Speichere sie nur kurz, importiere sie und lösche sie danach endgültig.</span></div>
-      <label className="check"><input type="checkbox" checked={ok} onChange={e => setOk(e.target.checked)} /> Ich verstehe das und möchte die unverschlüsselte Datei erzeugen.</label>
-      <div><button className="btn danger" disabled={!ok || busy || items.length === 0} onClick={run}>{busy ? 'Exportiere …' : 'Bitwarden-JSON exportieren'}</button></div>
+      <h3><Icon n="upload" s={16} /> Export</h3>
+      <p className="mut small"><b>Bitwarden-JSON:</b> Logins, Authenticator, Passkeys, Notizen, VPN-Konfigurationen (Import in Bitwarden: Tresor → Werkzeuge → Tresor importieren → „Bitwarden (json)“). <b>Authenticator-JSON:</b> nur die 2FA-Einträge, für Bitwarden Authenticator (Einstellungen → Importieren). <b>otpauth-Liste:</b> ein Link pro Zeile für andere Apps. Dateien aus dem Tresor sind nicht enthalten. Eine direkte Synchronisation mit dem Bitwarden-Server gibt es nicht, der Tresor bleibt offline.</p>
+      <div className="notice bad"><Icon n="warn" s={16} /><span><b>Alle Exportdateien sind NICHT verschlüsselt</b> und enthalten Passwörter bzw. 2FA-Secrets im Klartext. Speichere sie nur kurz, importiere sie und lösche sie danach endgültig.</span></div>
+      <label className="check"><input type="checkbox" checked={ok} onChange={e => setOk(e.target.checked)} /> Ich verstehe das und möchte unverschlüsselte Dateien erzeugen.</label>
+      <div className="row">
+        <button className="btn danger" disabled={off} onClick={() => run('bitwarden')}>Bitwarden-JSON</button>
+        <button className="btn danger" disabled={off} onClick={() => run('authenticator')}>Authenticator-JSON</button>
+        <button className="btn danger" disabled={off} onClick={() => run('lines')}>otpauth-Liste (.txt)</button>
+      </div>
+    </section>
+  )
+}
+
+interface BwState { status?: string; email?: string; server?: string }
+
+/** Lokale Verbindung zum Bitwarden-CLI (`bw serve`): Einträge lesen und in die Importvorschau laden. Experimentell. */
+function BwConnect({ add, say }: { add: (l: Loaded) => void; say: (m: string) => void }) {
+  const [port, setPort] = useState('8087')
+  const [st, setSt] = useState<BwState | null>(null)
+  const [pw, setPw] = useState('')
+  const [msg, setMsg] = useState('')
+  const [busy, setBusy] = useState(false)
+  const call = async (op: string, extra: object = {}) => (await api('POST', `/api/bw/${op}`, JSON.stringify({ port: Number(port), ...extra }))).json()
+  const guard = async (f: () => Promise<void>) => { setBusy(true); setMsg(''); try { await f() } catch (e) { setMsg((e as Error).message) } setBusy(false) }
+  const check = () => guard(async () => { try { setSt(await call('status')) } catch (e) { setSt(null); throw e } })
+  const start = () => guard(async () => { await call('start'); setSt(await call('status')) })
+  const unlock = () => guard(async () => {
+    const r = await call('unlock', { password: pw }); setPw('')
+    if (!r.ok) setMsg(r.message || 'Entsperren fehlgeschlagen'); setSt(await call('status'))
+  })
+  const pull = () => guard(async () => {
+    const d = await call('items')
+    const p = parseImport(JSON.stringify({ encrypted: false, folders: d.folders, items: d.items }))
+    add({ file: `Bitwarden (bw serve${st?.email ? ', ' + st.email : ''})`, ...p }); say(`${p.items.length} Einträge aus Bitwarden geladen`)
+  })
+  return (
+    <section className="card">
+      <h3><Icon n="globe" s={16} /> Bitwarden verbinden <span className="badge">lokal · experimentell</span></h3>
+      <p className="mut small">Liest deinen Bitwarden-Tresor über das <b>Bitwarden-CLI</b> (<code>bw serve</code>, nur auf diesem Rechner, Standard-Port 8087). Es wird nichts in Bitwarden verändert. Einmalig nötig: Bitwarden-CLI installieren (bitwarden.com/help/cli) und <code>bw login</code> ausführen. Danach kann der Knopf unten <code>bw serve</code> starten. Dein Bitwarden-Master-Passwort geht nur an dein lokales <code>bw</code> und wird nicht gespeichert.</p>
+      <div className="row">
+        <label style={{ margin: 0, width: 110 }}>Port<input value={port} onChange={e => setPort(e.target.value.replace(/\D/g, ''))} inputMode="numeric" /></label>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
+          <button className="btn" disabled={busy} onClick={check}>Verbindung prüfen</button>
+          <button className="btn" disabled={busy} onClick={start}>bw serve starten</button>
+        </div>
+      </div>
+      {st && <p className="small">Status: <b>{{ unlocked: 'entsperrt', locked: 'gesperrt', unauthenticated: 'nicht angemeldet (bw login)' }[st.status ?? ''] ?? st.status ?? 'unbekannt'}</b>{st.email ? ` · ${st.email}` : ''}{st.server ? ` · ${st.server}` : ''}</p>}
+      {st?.status === 'locked' && (
+        <div className="inline"><input type="password" placeholder="Bitwarden-Master-Passwort" value={pw} onChange={e => setPw(e.target.value)} autoComplete="off" />
+          <button className="btn" disabled={busy || !pw} onClick={unlock}>Entsperren</button></div>
+      )}
+      {msg && <div className="err" role="alert">{msg}</div>}
+      {st?.status === 'unlocked' && <div><button className="btn primary" disabled={busy} onClick={pull}>{busy ? 'Lade …' : 'Tresor aus Bitwarden laden'}</button></div>}
     </section>
   )
 }

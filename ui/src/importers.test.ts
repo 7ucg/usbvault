@@ -84,7 +84,7 @@ test('Duplikat-Schlüssel ignoriert Groß/Kleinschreibung und Leerraum', () => {
 })
 
 // ---------- Passkeys, VPN, Authenticator, Export ----------
-import { toBitwarden } from './exporters.ts'
+import { toAuthenticator, toBitwarden, toOtpLines } from './exporters.ts'
 
 test('Bitwarden: Passkey wird eigener Eintrag, Login ohne Passwort/TOTP entfällt', () => {
   const j = { encrypted: false, folders: [], items: [
@@ -131,4 +131,74 @@ test('Export → Import (Bitwarden-Format) bewahrt alle Typen', () => {
   assert.deepEqual([back[0].name, back[0].user, back[0].secret, back[0].tags, back[0].fav, back[0].totp], ['Jira', 'baron', 'p"w,1', 'Arbeit', true, 'AAAA'])
   assert.deepEqual([back[2].extra!.credential_id, back[2].extra!.private_key, back[2].extra!.counter], ['c1', 'KEY', '2'])
   assert.deepEqual([back[3].name, back[3].extra!.protocol], ['home', 'wireguard']); assert.equal(back[4].content, 'Passwort: abc')
+})
+
+// ---------- Authenticator-Apps ----------
+import { totpCode } from './totp.ts'
+
+test('Bitwarden Authenticator (JSON und CSV): Benutzername + otpauth, kein Passwort → Authenticator', () => {
+  const uri = 'otpauth://totp/Amazon:alice@bitwarden.com?secret=IIO5SCP3766LMSAB5HJCQPNDCCNAZ532&issuer=Amazon&algorithm=SHA1&digits=6&period=30'
+  const j = parseImport(JSON.stringify({ encrypted: false, items: [{ favorite: false, id: 'x', login: { totp: uri, username: 'alice@bitwarden.com' }, name: 'Amazon', type: 1 }] }))
+  assert.deepEqual([j.items[0].kind, j.items[0].name, j.items[0].user, j.items[0].totp], ['totp', 'Amazon', 'alice@bitwarden.com', uri])
+  const c = parseImport(`folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n,,login,Amazon,,,0,,alice@bitwarden.com,,${uri}`)
+  assert.deepEqual([c.items[0].kind, c.items[0].totp === uri], ['totp', true])
+})
+
+test('Aegis: Parameter, Steam, Gruppen; verschlüsselt wird abgelehnt', async () => {
+  const j = { version: 1, header: { slots: null, params: null }, db: { version: 2, groups: [{ uuid: 'g1', name: 'Arbeit' }], entries: [
+    { type: 'totp', name: 'alice', issuer: 'GitHub', note: 'n', favorite: true, groups: ['g1'], info: { secret: 'JBSWY3DPEHPK3PXP', algo: 'SHA256', digits: 8, period: 30 } },
+    { type: 'steam', name: 'gamer', issuer: 'Steam', info: { secret: 'JBSWY3DPEHPK3PXP', algo: 'SHA1', digits: 5, period: 30 } },
+    { type: 'hotp', name: 'x', issuer: 'Y', info: { secret: 'AAAA', counter: 1 } }] } }
+  const p = parseImport(JSON.stringify(j))
+  assert.equal(p.source, 'Aegis (JSON)'); assert.equal(p.items.length, 2); assert.equal(p.warnings.length, 1)
+  assert.deepEqual([p.items[0].name, p.items[0].user, p.items[0].fav, p.items[0].tags, p.items[0].note], ['GitHub', 'alice', true, 'Arbeit', 'n'])
+  assert.match(p.items[0].totp, /algorithm=SHA256&digits=8/); assert.match(p.items[1].totp, /^steam:\/\//)
+  const enc = parseImport(JSON.stringify({ version: 1, header: { slots: [{ type: 1 }], params: {} }, db: 'base64…' }))
+  assert.equal(enc.items.length, 0); assert.match(enc.warnings[0], /unverschlüsselt/)
+  // Kette: importierte Parameter ergeben den RFC-6238-Wert (SHA256, 8 Stellen, t=59)
+  const rfc = parseImport(JSON.stringify({ db: { entries: [{ type: 'totp', name: 'a', issuer: 'T', info: { secret: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA====', algo: 'SHA256', digits: 8, period: 30 } }] } }))
+  assert.equal((await totpCode(rfc.items[0].totp, 59_000))!.code, '46119246')
+})
+
+test('2FAS: Services, Gruppen; passwortgeschützt wird abgelehnt', () => {
+  const j = { schemaVersion: 4, groups: [{ id: 'g', name: 'Privat' }], services: [
+    { name: 'Discord', secret: 'JBSWY3DPEHPK3PXP', groupId: 'g', otp: { issuer: 'Discord', account: 'me', digits: 6, period: 30, algorithm: 'SHA1', tokenType: 'TOTP' } }] }
+  const p = parseImport(JSON.stringify(j))
+  assert.deepEqual([p.source, p.items[0].name, p.items[0].user, p.items[0].tags], ['2FAS (.2fas)', 'Discord', 'me', 'Privat'])
+  const enc = parseImport(JSON.stringify({ schemaVersion: 4, servicesEncrypted: 'abc:def:ghi', services: null }))
+  assert.equal(enc.items.length, 0); assert.match(enc.warnings[0], /Passwort/)
+})
+
+test('Raivo-JSON', () => {
+  const p = parseImport(JSON.stringify([{ secret: 'JBSWY3DPEHPK3PXP', issuer: 'Dropbox', account: 'me@x.de', algorithm: 'SHA1', digits: '6', timer: '30', kind: 'TOTP', pinned: 'true' }, { secret: 'AAAA', issuer: 'H', account: 'h', kind: 'HOTP' }]))
+  assert.deepEqual([p.source, p.items.length, p.items[0].name, p.items[0].fav, p.warnings.length], ['Raivo (JSON)', 1, 'Dropbox', true, 1])
+})
+
+test('otpauth-Liste und Google-Authenticator-Migration', () => {
+  const lines = 'otpauth://totp/Example:alice@google.com?secret=JBSWY3DPEHPK3PXP&issuer=Example\nsteam://JBSWY3DPEHPK3PXP\notpauth://hotp/X?secret=AAAA&counter=1\n'
+  const p = parseImport(lines)
+  assert.deepEqual([p.source, p.items.length, p.warnings.length], ['otpauth-Liste', 2, 1])
+  assert.deepEqual([p.items[0].name, p.items[0].user], ['Example', 'alice@google.com'])
+  const m = parseImport('otpauth-migration://offline?data=CjEKCkhlbGxvId6tvu8SGEV4YW1wbGU6YWxpY2VAZ29vZ2xlLmNvbRoHRXhhbXBsZTAC')
+  assert.equal(m.items.length, 1)
+  assert.deepEqual([m.items[0].name, m.items[0].user], ['Example', 'alice@google.com'])
+  assert.match(m.items[0].totp, /secret=JBSWY3DPEHPK3PXP/)
+})
+
+test('Authenticator-Export: nackte Secrets werden otpauth-Links, Rundlauf bleibt gleich', async () => {
+  const mk = (o: Partial<import('./lib').Item>) => ({ id: 'i', kind: 'totp', name: '', user: '', secret: '', url: '', note: '', tags: '', totp: '', fav: false, extra: {}, size: 0, stored: 0, ts: 0, ...o }) as import('./lib').Item
+  const items = [
+    mk({ name: 'GitHub', user: 'alice', totp: 'JBSWY3DPEHPK3PXP' }),
+    mk({ name: 'Amazon', totp: 'otpauth://totp/Amazon:a?secret=JBSWY3DPEHPK3PXP&issuer=Amazon&algorithm=SHA256&digits=8&period=60' }),
+    mk({ name: 'Ohne 2FA' }), mk({ name: 'Kaputt', totp: '!!!' }),
+  ]
+  const a = toAuthenticator(items)
+  assert.equal(a.items.length, 2); assert.equal(a.encrypted, false)
+  assert.match(a.items[0].login.totp, /^otpauth:\/\/totp\/GitHub:alice\?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&algorithm=SHA1&digits=6&period=30$/)
+  const back = parseImport(JSON.stringify(a)).items
+  assert.deepEqual(back.map(i => [i.kind, i.name]), [['totp', 'GitHub'], ['totp', 'Amazon']])
+  // Parameter überstehen den Weg: gleicher Code vor und nach Export/Import
+  for (let k = 0; k < 2; k++) assert.equal((await totpCode(back[k].totp, 1_700_000_000_000))!.code, (await totpCode(items[k].totp.startsWith('otp') ? items[k].totp : a.items[k].login.totp, 1_700_000_000_000))!.code)
+  assert.equal(toOtpLines(items).trim().split('\n').length, 2)
+  assert.equal(parseImport(toOtpLines(items)).items.length, 2, 'Liste lässt sich wieder importieren')
 })

@@ -5,6 +5,7 @@
 // Kryptografie (alles symmetrisch, 256 Bit → quantenresistent; Grover lässt ≥128 Bit übrig, kein RSA/ECC):
 //   Passwort --Argon2id--> KEK --entschlüsselt--> Vault-Key (zufällig, 32 Byte) --XChaCha20-Poly1305--> Index + Blobs
 //   Recovery-Key (zufällig, 32 Byte) entschlüsselt denselben Vault-Key → Passwort ändern/vergessen ohne Datenverlust.
+mod bw;
 mod drive;
 mod peer;
 mod setup;
@@ -94,6 +95,7 @@ struct St {
     port: u16,
     quit: bool,
     drive: drive::Drive,
+    bw_child: Option<std::process::Child>, // selbst gestartetes `bw serve`
 }
 
 fn rand_bytes<const N: usize>() -> [u8; N] {
@@ -553,6 +555,91 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
     }
 
     match (&method, parts.as_slice()) {
+        (Method::Post, ["api", "bw", op]) => {
+            #[derive(Deserialize)]
+            struct R {
+                port: u16,
+                #[serde(default)]
+                password: String,
+            }
+            let Ok(r) = serde_json::from_slice::<R>(&body(rq)) else {
+                return text(400, "json");
+            };
+            if !bw::valid_port(r.port) || r.port == st.port {
+                return text(400, "Ungültiger Port");
+            }
+            let fail = |e: String| text(502, &e);
+            let parse = |b: &str| serde_json::from_str::<serde_json::Value>(b).unwrap_or_default();
+            return match *op {
+                "status" => match bw::call(r.port, "GET", "/status", None) {
+                    Ok((_, b)) => {
+                        let st = &parse(&b)["data"]["template"];
+                        json(
+                            &serde_json::json!({ "status": st["status"], "email": st["userEmail"], "server": st["serverUrl"] }),
+                        )
+                    }
+                    Err(e) => fail(e),
+                },
+                "unlock" => {
+                    let payload = serde_json::json!({ "password": r.password }).to_string();
+                    match bw::call(r.port, "POST", "/unlock", Some(&payload)) {
+                        Ok((code, b)) => {
+                            let v = parse(&b); // der Sitzungsschlüssel ("raw") wird bewusst nicht weitergegeben
+                            json(
+                                &serde_json::json!({ "ok": code < 300 && v["success"] != false, "message": v["message"].as_str().or(v["data"]["title"].as_str()) }),
+                            )
+                        }
+                        Err(e) => fail(e),
+                    }
+                }
+                "items" => {
+                    let _ = bw::call(r.port, "POST", "/sync", None); // aktuellen Stand holen; Fehler egal
+                    let list = |path: &str| -> Result<Vec<serde_json::Value>, String> {
+                        let (code, b) = bw::call(r.port, "GET", path, None)?;
+                        let v = parse(&b);
+                        if code >= 300 || v["success"] == false {
+                            return Err(v["message"]
+                                .as_str()
+                                .unwrap_or("bw serve meldet einen Fehler (entsperrt?)")
+                                .to_string());
+                        }
+                        Ok(v["data"]["data"]
+                            .as_array()
+                            .or(v["data"].as_array())
+                            .cloned()
+                            .unwrap_or_default())
+                    };
+                    match (list("/list/object/folders"), list("/list/object/items")) {
+                        (Ok(folders), Ok(items)) => {
+                            json(&serde_json::json!({ "folders": folders, "items": items }))
+                        }
+                        (Err(e), _) | (_, Err(e)) => fail(e),
+                    }
+                }
+                "start" => {
+                    if st.bw_child.is_some() {
+                        return json(
+                            &serde_json::json!({ "started": false, "message": "läuft bereits (von uns gestartet)" }),
+                        );
+                    }
+                    match Command::new("bw")
+                        .args(["serve", "--port", &r.port.to_string()])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                    {
+                        Ok(c) => {
+                            st.bw_child = Some(c);
+                            std::thread::sleep(std::time::Duration::from_millis(1500));
+                            json(&serde_json::json!({ "started": true }))
+                        }
+                        Err(_) => fail("Bitwarden-CLI (bw) nicht gefunden. Installation: bitwarden.com/help/cli".into()),
+                    }
+                }
+                _ => text(404, "nf"),
+            };
+        }
         (Method::Post, ["api", "lock"]) => {
             st.key = None;
             st.items.clear();
@@ -766,6 +853,7 @@ fn serve() {
         port,
         quit: false,
         drive,
+        bw_child: None,
     };
     for mut rq in server.incoming_requests() {
         let r = handle(&mut st, &mut rq);
@@ -773,6 +861,9 @@ fn serve() {
         if st.quit {
             break;
         }
+    }
+    if let Some(mut c) = st.bw_child.take() {
+        let _ = c.kill(); // selbst gestartetes bw serve nicht verwaist zurücklassen
     }
 }
 
@@ -793,6 +884,7 @@ mod tests {
             port: 0,
             quit: false,
             drive: drive::Drive::allow_for_tests(),
+            bw_child: None,
         }
     }
     fn tmp() -> PathBuf {

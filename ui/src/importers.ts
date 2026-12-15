@@ -2,6 +2,8 @@
 // Unterstützt: Bitwarden (JSON/CSV), Chrome/Google/Edge (CSV), Firefox, LastPass, 1Password (CSV), KeePass/KeePassXC (CSV/XML),
 // Proton Pass, Dashlane sowie beliebige CSV-/JSON-Listen mit gängigen Spaltennamen.
 
+import { b32encode, makeOtpauth, parseOtp } from './totp.ts'
+
 export interface Imp {
   kind: 'password' | 'text' | 'passkey' | 'vpn' | 'totp'
   name: string; user: string; secret: string; url: string; note: string; tags: string; totp: string; fav: boolean
@@ -85,7 +87,7 @@ export function fromRows(rows: string[][], source?: string): Parsed {
     const user = g(c.user) || g(mail)
     // Notizen: ausdrücklicher Typ, LastPass-Secure-Note oder Zeile nur mit Notiztext
     const isNote = (type && type !== 'login' && type !== 'password') || url === 'http://sn' || (!g(c.pass) && !user && !url && note)
-    if (!isNote && !g(c.pass) && !user && base.totp) items.push(mk({ ...base, kind: 'totp', note }))
+    if (!isNote && !g(c.pass) && base.totp) items.push(mk({ ...base, kind: 'totp', note }))
     else if (isNote) items.push(mk({ ...base, kind: 'text', url: url === 'http://sn' ? '' : url, content: note }))
     else items.push(mk({ ...base, user, secret: g(c.pass), note }))
   }
@@ -111,7 +113,7 @@ function fromBitwarden(j: any): Parsed {
       const hasLogin = passkeys.length ? !!(l.password || l.totp) : true
       // Login-Eintrag; war er nur ein Passkey-Träger ohne eigene Zugangsdaten, entfällt er
       if (hasLogin || !passkeys.length) {
-        const totpOnly = !l.password && !l.username && l.totp
+        const totpOnly = !l.password && l.totp
         items.push(mk({ ...common, kind: totpOnly ? 'totp' : 'password', user: l.username ?? '', secret: l.password ?? '', totp: l.totp ?? '', url: uris[0] ?? '', note }))
       }
       for (const k of passkeys) {
@@ -170,6 +172,95 @@ function fromKeePassXml(xml: string): Parsed {
   return { source: 'KeePass (XML)', items, warnings: items.length ? [] : ['Keine Einträge im XML gefunden.'] }
 }
 
+// ---------- Authenticator-Apps ----------
+type Entry = { issuer?: string; account?: string; secret: string; alg?: string; digits?: number; period?: number; steam?: boolean; note?: string; fav?: boolean; tags?: string }
+function totpItem(e: Entry): Imp {
+  const issuer = (e.issuer ?? '').trim(), account = (e.account ?? '').trim()
+  const uri = e.steam ? 'steam://' + e.secret.replace(/\s/g, '').toUpperCase() : makeOtpauth({ issuer, account, secret: e.secret, alg: e.alg, digits: e.digits, period: e.period })
+  return mk({ kind: 'totp', name: issuer || account, user: issuer ? account : '', totp: uri, note: e.note ?? '', fav: !!e.fav, tags: e.tags ?? '' })
+}
+const algOf = (a?: string) => (a ?? 'SHA1').toUpperCase().replace('-', '')
+
+function fromAegis(j: any): Parsed {
+  if (j.header?.slots) return { source: 'Aegis (verschlüsselt)', items: [], warnings: ['Verschlüsselter Aegis-Export wird nicht unterstützt. Exportiere in Aegis unverschlüsselt (JSON).'] }
+  const groups = new Map<string, string>((j.db?.groups ?? []).map((g: any) => [g.uuid, g.name]))
+  let skipped = 0
+  const items: Imp[] = []
+  for (const e of j.db?.entries ?? []) {
+    const type = String(e.type ?? '').toLowerCase()
+    if (type !== 'totp' && type !== 'steam') { skipped++; continue }
+    items.push(totpItem({ issuer: e.issuer, account: e.name, secret: e.info?.secret ?? '', alg: algOf(e.info?.algo), digits: e.info?.digits, period: e.info?.period, steam: type === 'steam',
+      note: e.note, fav: e.favorite, tags: (e.groups ?? []).map((g: string) => groups.get(g)).filter(Boolean).join(', ') }))
+  }
+  return { source: 'Aegis (JSON)', items, warnings: skipped ? [`${skipped} Einträge (z. B. HOTP) übersprungen.`] : [] }
+}
+
+function from2fas(j: any): Parsed {
+  if (j.servicesEncrypted && !Array.isArray(j.services)) return { source: '2FAS (verschlüsselt)', items: [], warnings: ['Passwortgeschützte 2FAS-Backups werden nicht unterstützt. Exportiere ein Backup ohne Passwort.'] }
+  const groups = new Map<string, string>((j.groups ?? []).map((g: any) => [g.id, g.name]))
+  const items = (j.services ?? []).map((s: any) => totpItem({ issuer: s.otp?.issuer || s.name, account: s.otp?.account || s.otp?.label, secret: s.secret ?? '', alg: algOf(s.otp?.algorithm), digits: s.otp?.digits, period: s.otp?.period,
+    steam: String(s.otp?.tokenType ?? '').toUpperCase() === 'STEAM', note: s.notes, tags: groups.get(s.groupId) ?? '' }))
+  return { source: '2FAS (.2fas)', items, warnings: [] }
+}
+
+function fromRaivo(list: any[]): Parsed {
+  const items = list.filter(e => String(e.kind ?? 'TOTP').toUpperCase() === 'TOTP').map(e => totpItem({ issuer: e.issuer, account: e.account, secret: e.secret ?? '', alg: algOf(e.algorithm), digits: Number(e.digits) || 6, period: Number(e.timer) || 30, fav: String(e.pinned) === 'true' }))
+  return { source: 'Raivo (JSON)', items, warnings: list.length - items.length ? [`${list.length - items.length} HOTP-Einträge übersprungen.`] : [] }
+}
+
+// Google Authenticator "Konten übertragen": otpauth-migration://offline?data=<Base64 eines Protobuf>
+function readVarint(b: Uint8Array, i: number): [number, number] {
+  let v = 0, s = 0
+  for (;;) { const x = b[i++]; v += (x & 0x7f) * 2 ** s; if (x < 0x80) break; s += 7 }
+  return [v, i]
+}
+function readFields(b: Uint8Array): { f: number; v: number | Uint8Array }[] {
+  const out: { f: number; v: number | Uint8Array }[] = []
+  for (let i = 0; i < b.length;) {
+    const [tag, j] = readVarint(b, i); i = j
+    const f = tag >> 3, w = tag & 7
+    if (w === 0) { const [v, k] = readVarint(b, i); i = k; out.push({ f, v }) }
+    else if (w === 2) { const [n, k] = readVarint(b, i); out.push({ f, v: b.slice(k, k + n) }); i = k + n }
+    else throw new Error('Protobuf-Wiretyp ' + w + ' nicht unterstützt')
+  }
+  return out
+}
+function fromMigration(uri: string): Entry[] | null {
+  const data = /[?&]data=([^&\s]+)/.exec(uri)?.[1]
+  if (!data) return null
+  const b64 = decodeURIComponent(data).replace(/-/g, '+').replace(/_/g, '/')
+  const bin = atob(b64.padEnd(Math.ceil(b64.length / 4) * 4, '='))
+  const bytes = Uint8Array.from(bin, c => c.charCodeAt(0))
+  const td = new TextDecoder()
+  const out: Entry[] = []
+  for (const top of readFields(bytes)) {
+    if (top.f !== 1 || !(top.v instanceof Uint8Array)) continue
+    const o: Record<number, number | Uint8Array> = {}
+    for (const x of readFields(top.v)) o[x.f] = x.v
+    if ((o[6] ?? 2) !== 2 || !(o[1] instanceof Uint8Array)) continue // nur TOTP
+    const name = o[2] instanceof Uint8Array ? td.decode(o[2]) : '', issuer = o[3] instanceof Uint8Array ? td.decode(o[3]) : ''
+    out.push({ issuer: issuer || (name.includes(':') ? name.split(':')[0] : ''), account: name.includes(':') ? name.slice(name.indexOf(':') + 1) : name,
+      secret: b32encode(o[1]), alg: ['SHA1', 'SHA1', 'SHA256', 'SHA512'][Number(o[4] ?? 1)] ?? 'SHA1', digits: o[5] === 2 ? 8 : 6, period: 30 })
+  }
+  return out
+}
+
+/** Liste mit otpauth://-, otpauth-migration://- oder steam://-Links (eine pro Zeile). */
+function fromOtpLines(text: string): Parsed {
+  const items: Imp[] = []
+  const warnings: string[] = []
+  for (const line of text.split(/\r?\n/).map(l => l.trim()).filter(Boolean)) {
+    if (/^otpauth-migration:/i.test(line)) {
+      try { (fromMigration(line) ?? []).forEach(e => items.push(totpItem(e))) } catch (e) { warnings.push('Migrations-Link nicht lesbar: ' + (e as Error).message) }
+    } else {
+      const p = parseOtp(line)
+      if (!p) { warnings.push('Zeile übersprungen: ' + line.slice(0, 40) + '…'); continue }
+      items.push(mk({ kind: 'totp', name: p.issuer || p.account, user: p.issuer ? p.account : '', totp: line }))
+    }
+  }
+  return { source: 'otpauth-Liste', items, warnings }
+}
+
 // ---------- VPN-Konfigurationen (WireGuard .conf, OpenVPN .ovpn) ----------
 function fromVpn(text: string, filename: string | undefined): Parsed | null {
   const wg = /^\s*\[Interface\]/im.test(text) && /PrivateKey\s*=/i.test(text)
@@ -187,10 +278,13 @@ export function parseImport(text: string, filename?: string): Parsed {
   try {
     const vpn = fromVpn(t, filename)
     if (vpn) return vpn
+    if (/^\s*(otpauth(-migration)?|steam):\/\//i.test(t) && !/^[{[<]/.test(t)) return fromOtpLines(t)
     if (t.startsWith('<')) return fromKeePassXml(t)
     if (t.startsWith('{') || t.startsWith('[')) {
       const j = JSON.parse(t)
-      if (Array.isArray(j)) return fromJsonList(j)
+      if (Array.isArray(j)) return j.length && j.every(x => x && typeof x === 'object' && 'secret' in x && ('issuer' in x || 'account' in x)) ? fromRaivo(j) : fromJsonList(j)
+      if (j.db?.entries || j.header?.slots) return fromAegis(j)
+      if (Array.isArray(j.services) || j.servicesEncrypted) return from2fas(j)
       if (Array.isArray(j.items) && (j.folders !== undefined || j.encrypted !== undefined)) return fromBitwarden(j)
       for (const k of ['items', 'logins', 'entries', 'passwords', 'credentials']) if (Array.isArray(j[k])) return fromJsonList(j[k])
       return { source: 'JSON', items: [], warnings: ['JSON-Struktur nicht erkannt.'] }

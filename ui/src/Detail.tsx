@@ -160,25 +160,26 @@ export default function Detail({ item, reload, say, copy, onGone, onBack }: Prop
 }
 
 function Totp({ secret, onChange, copy, big }: { secret: string; onChange: (v: string) => void; copy: (v: string, w: string) => void; big?: boolean }) {
-  const [code, setCode] = useState<string | null>(null)
+  const [res, setRes] = useState<{ code: string; period: number } | null>(null)
   const [left, setLeft] = useState(30)
   useEffect(() => {
     let live = true
     const tick = async () => {
-      setLeft(30 - (Math.floor(Date.now() / 1000) % 30))
-      const c = secret.trim() ? await totpCode(secret).catch(() => null) : null
-      if (live) setCode(c)
+      const r = secret.trim() ? await totpCode(secret).catch(() => null) : null
+      if (!live) return
+      setRes(r); if (r) setLeft(r.period - (Math.floor(Date.now() / 1000) % r.period))
     }
     tick(); const t = setInterval(tick, 1000)
     return () => { live = false; clearInterval(t) }
   }, [secret])
+  const shown = res ? (res.code.length === 6 ? `${res.code.slice(0, 3)} ${res.code.slice(3)}` : res.code.length === 8 ? `${res.code.slice(0, 4)} ${res.code.slice(4)}` : res.code) : ''
   return (
-    <label>2FA-Secret (Base32 oder otpauth://-Link)
+    <label>2FA-Secret (Base32, otpauth://- oder steam://-Link)
       <input className="mono" value={secret} onChange={e => onChange(e.target.value)} placeholder="JBSWY3DPEHPK3PXP" autoComplete="off" spellCheck={false} />
-      {code && (
-        <button type="button" className={`totp ${big ? 'big' : ''}`} onClick={() => copy(code, '2FA-Code')} aria-label="2FA-Code kopieren">
-          <span className="code">{code.slice(0, 3)} {code.slice(3)}</span>
-          <span className="timer"><i style={{ width: `${(left / 30) * 100}%`, background: left <= 5 ? 'var(--bad)' : 'var(--acc)' }} /></span>
+      {res && (
+        <button type="button" className={`totp ${big ? 'big' : ''}`} onClick={() => copy(res.code, '2FA-Code')} aria-label="2FA-Code kopieren">
+          <span className="code">{shown}</span>
+          <span className="timer"><i style={{ width: `${(left / res.period) * 100}%`, background: left <= 5 ? 'var(--bad)' : 'var(--acc)' }} /></span>
           <small>{left}s</small>
         </button>
       )}
