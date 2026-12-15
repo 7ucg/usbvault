@@ -57,6 +57,7 @@ Unter **Import & Export** wählst du zuerst deine alte App und siehst Schritt f�
 |---|---|---|
 | **Bitwarden** | Web-Tresor → Tools → Tresor exportieren | `.json` (unverschlüsselt) oder `.csv` |
 | **Google Passwortmanager / Chrome / Edge** | `passwords.google.com` → Einstellungen → Passwörter exportieren, oder `chrome://password-manager/settings` | `.csv` |
+| **Microsoft Edge / Authenticator-Passwörter** | `edge://wallet/passwords` → Menü → Kennwörter exportieren (die Authenticator-App hat das Ausfüllen 2025 eingestellt, die Passwörter liegen in Edge) | `.csv` |
 | **Firefox** | `about:logins` → Menü → Passwörter exportieren | `.csv` |
 | **LastPass** | Erweiterte Optionen → Exportieren | `.csv` |
 | **1Password** | Datei → Exportieren | `.csv` |
