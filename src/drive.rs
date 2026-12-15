@@ -28,7 +28,8 @@ impl Drive {
     }
 }
 
-/// Bewertung aus Sysfs-Pfad und removable-Flag (rein, gut testbar).
+/// Bewertung aus Sysfs-Pfad und removable-Flag (rein, gut testbar; nur unter Linux produktiv genutzt).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn classify(sys_path: &str, removable: bool) -> (bool, &'static str) {
     let usb = sys_path
         .split('/')
