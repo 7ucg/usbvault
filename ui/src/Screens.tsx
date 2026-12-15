@@ -1,0 +1,201 @@
+import { useEffect, useMemo, useState } from 'react'
+import Icon from './Icon'
+import { api, fmtSize, getJson, strength, type Info, type Item } from './lib'
+
+export interface Prefs { theme: 'auto' | 'dark' | 'light'; idle: number; clip: number }
+
+export function Brand({ size = 30 }: { size?: number }) {
+  return <span className="mark" style={{ width: size, height: size }}><Icon n="lock" s={size * 0.55} /></span>
+}
+
+export function Meter({ pw }: { pw: string }) {
+  const st = strength(pw)
+  return (
+    <div className="meter" aria-label={`Passwortstärke ${st.label}`}>
+      <div><i style={{ width: `${st.score * 100}%`, background: st.color }} /></div>
+      <small style={{ color: st.color }}>{st.label}</small>
+    </div>
+  )
+}
+
+type Mode = 'login' | 'create' | 'recover'
+
+export function Auth({ exists, legacy, onDone }: { exists: boolean; legacy: boolean; onDone: () => void }) {
+  const [mode, setMode] = useState<Mode>(exists ? 'login' : 'create')
+  const [pw, setPw] = useState(''); const [pw2, setPw2] = useState(''); const [rk, setRk] = useState('')
+  const [err, setErr] = useState(''); const [busy, setBusy] = useState(false)
+  const [recovery, setRecovery] = useState<string | null>(null)
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault(); setErr('')
+    if (mode !== 'login' && pw !== pw2) return setErr('Die Passwörter sind nicht gleich.')
+    if (mode !== 'login' && pw.length < 8) return setErr('Mindestens 8 Zeichen.')
+    setBusy(true)
+    try {
+      if (mode === 'recover') {
+        await api('POST', '/api/recover', JSON.stringify({ a: rk, b: pw })); onDone()
+      } else {
+        const r = await (await api('POST', '/api/unlock', pw)).json()
+        if (r.recovery) setRecovery(r.recovery); else onDone()
+      }
+    } catch (x) {
+      setErr(mode === 'recover' ? 'Recovery-Key ungültig.' : mode === 'login' ? 'Falsches Passwort.' : String((x as Error).message))
+    }
+    setBusy(false)
+  }
+
+  if (recovery) return <RecoveryKey rk={recovery} onDone={onDone} />
+  if (legacy) return (
+    <div className="auth"><div className="auth-card">
+      <Brand size={44} /><h1>Alter Tresor gefunden</h1>
+      <p className="mut">Dieser Ordner enthält einen Tresor im alten Format (v1). Benenne den Ordner <code>vault</code> um (z. B. in <code>vault-alt</code>) und starte neu, dann wird ein neuer Tresor angelegt.</p>
+    </div></div>
+  )
+
+  const title = mode === 'login' ? 'Tresor entsperren' : mode === 'create' ? 'Neuen Tresor anlegen' : 'Zugang wiederherstellen'
+  return (
+    <div className="auth">
+      <form className="auth-card" onSubmit={submit}>
+        <Brand size={44} />
+        <h1>{title}</h1>
+        <p className="mut">
+          {mode === 'create' && 'Wähle ein starkes Master-Passwort. Es verlässt dieses Gerät nie.'}
+          {mode === 'login' && 'Alles liegt komprimiert und verschlüsselt auf diesem Stick.'}
+          {mode === 'recover' && 'Gib deinen Recovery-Key ein und lege ein neues Master-Passwort fest. Deine Daten bleiben erhalten.'}
+        </p>
+        {mode === 'recover' && <input placeholder="Recovery-Key (64 Zeichen, mit oder ohne Bindestriche)" value={rk} onChange={e => setRk(e.target.value)} autoComplete="off" spellCheck={false} />}
+        <input type="password" autoFocus placeholder={mode === 'recover' ? 'Neues Master-Passwort' : 'Master-Passwort'} value={pw} onChange={e => setPw(e.target.value)} autoComplete="off" />
+        {mode !== 'login' && <>
+          <Meter pw={pw} />
+          <input type="password" placeholder="Wiederholen" value={pw2} onChange={e => setPw2(e.target.value)} autoComplete="off" />
+        </>}
+        <div className="err" role="alert">{err}</div>
+        <button className="btn primary big" disabled={busy || !pw}>{busy ? 'Entschlüssele …' : mode === 'create' ? 'Tresor anlegen' : mode === 'login' ? 'Entsperren' : 'Wiederherstellen'}</button>
+        {exists && <button type="button" className="link" onClick={() => { setMode(mode === 'recover' ? 'login' : 'recover'); setErr('') }}>
+          {mode === 'recover' ? 'Zurück zur Anmeldung' : 'Passwort vergessen? Recovery-Key nutzen'}</button>}
+        <div className="foot"><Icon n="shield" s={14} /> XChaCha20-Poly1305 · Argon2id · quantenresistent</div>
+      </form>
+    </div>
+  )
+}
+
+function RecoveryKey({ rk, onDone }: { rk: string; onDone: () => void }) {
+  const [ok, setOk] = useState(false)
+  const grouped = rk.match(/.{8}/g)!.join('-')
+  const download = () => {
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(new Blob([`USB Vault Recovery-Key\n\n${grouped}\n\nOhne Master-Passwort kann dieser Schlüssel den Tresor öffnen. Sicher und getrennt vom Stick aufbewahren.\n`], { type: 'text/plain' }))
+    a.download = 'usbvault-recovery-key.txt'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000)
+  }
+  return (
+    <div className="auth"><div className="auth-card wide">
+      <Brand size={44} />
+      <h1>Dein Recovery-Key</h1>
+      <p className="mut">Mit diesem Schlüssel kommst du in den Tresor, falls du das Master-Passwort vergisst. Er wird <b>nur jetzt einmal</b> angezeigt. Bewahre ihn getrennt vom Stick auf (Papier, anderer Passwortmanager).</p>
+      <div className="rk">{grouped.split('-').map((g, i) => <span key={i}>{g}</span>)}</div>
+      <div className="row">
+        <button className="btn" onClick={() => navigator.clipboard.writeText(grouped)}><Icon n="copy" s={16} /> Kopieren</button>
+        <button className="btn" onClick={download}><Icon n="download" s={16} /> Als Datei speichern</button>
+      </div>
+      <label className="check"><input type="checkbox" checked={ok} onChange={e => setOk(e.target.checked)} /> Ich habe den Recovery-Key sicher gespeichert.</label>
+      <button className="btn primary big" disabled={!ok} onClick={onDone}>Weiter zum Tresor</button>
+    </div></div>
+  )
+}
+
+export function Settings({ prefs, setPrefs, say }: { prefs: Prefs; setPrefs: (p: Prefs) => void; say: (m: string) => void }) {
+  const [info, setInfo] = useState<Info | null>(null)
+  const [old, setOld] = useState(''); const [nw, setNw] = useState(''); const [nw2, setNw2] = useState(''); const [err, setErr] = useState('')
+  useEffect(() => { getJson<Info>('/api/info').then(setInfo) }, [])
+  async function change(e: React.FormEvent) {
+    e.preventDefault(); setErr('')
+    if (nw !== nw2) return setErr('Die neuen Passwörter sind nicht gleich.')
+    try { await api('POST', '/api/passwd', JSON.stringify({ a: old, b: nw })); setOld(''); setNw(''); setNw2(''); say('Master-Passwort geändert') }
+    catch { setErr('Altes Passwort falsch oder neues zu kurz (min. 8).') }
+  }
+  const saved = info && info.orig > 0 ? Math.max(0, Math.round((1 - info.stored / info.orig) * 100)) : 0
+  const set = <K extends keyof Prefs>(k: K, v: Prefs[K]) => setPrefs({ ...prefs, [k]: v })
+  return (
+    <div className="panel scroll">
+      <h2>Einstellungen</h2>
+      <section className="card">
+        <h3><Icon n="shield" s={16} /> Verschlüsselung</h3>
+        <dl>
+          <dt>Verfahren</dt><dd>{info?.cipher ?? '…'}</dd>
+          <dt>Schlüsselableitung</dt><dd>{info?.kdf ?? '…'}</dd>
+          <dt>Einträge</dt><dd>{info?.items ?? '…'}</dd>
+          <dt>Dateien</dt><dd>{info ? `${fmtSize(info.orig)} → ${fmtSize(info.stored)} auf dem Stick${saved ? ` (−${saved} %)` : ''}` : '…'}</dd>
+        </dl>
+        <p className="mut small">Quantenresistent: Es kommen nur symmetrische 256-Bit-Verfahren zum Einsatz. Ein Quantenrechner (Grover) halbiert deren Sicherheit nur auf 128 Bit, RSA/ECC gibt es hier nicht. Der Datenverkehr läuft ausschließlich über 127.0.0.1 und verlässt dieses Gerät nie.</p>
+      </section>
+      <section className="card">
+        <h3><Icon n="key" s={16} /> Master-Passwort ändern</h3>
+        <form onSubmit={change} className="stack">
+          <input type="password" placeholder="Aktuelles Passwort" value={old} onChange={e => setOld(e.target.value)} autoComplete="off" />
+          <input type="password" placeholder="Neues Passwort" value={nw} onChange={e => setNw(e.target.value)} autoComplete="off" />
+          <Meter pw={nw} />
+          <input type="password" placeholder="Neues Passwort wiederholen" value={nw2} onChange={e => setNw2(e.target.value)} autoComplete="off" />
+          <div className="err" role="alert">{err}</div>
+          <div><button className="btn primary" disabled={!old || !nw}>Passwort ändern</button></div>
+        </form>
+        <p className="mut small">Deine Daten bleiben unverändert verschlüsselt. Nur der Schlüssel wird neu verpackt, der Recovery-Key bleibt gültig.</p>
+      </section>
+      <section className="card">
+        <h3><Icon n="gear" s={16} /> Darstellung & Sicherheit</h3>
+        <div className="grid2">
+          <label>Design
+            <select value={prefs.theme} onChange={e => set('theme', e.target.value as Prefs['theme'])}>
+              <option value="auto">Automatisch</option><option value="dark">Dunkel</option><option value="light">Hell</option>
+            </select></label>
+          <label>Automatisch sperren nach
+            <select value={prefs.idle} onChange={e => set('idle', +e.target.value)}>
+              {[1, 5, 10, 30, 60].map(m => <option key={m} value={m}>{m} Min.</option>)}
+            </select></label>
+          <label>Zwischenablage leeren nach
+            <select value={prefs.clip} onChange={e => set('clip', +e.target.value)}>
+              {[10, 20, 30, 60, 120].map(s => <option key={s} value={s}>{s} Sek.</option>)}
+            </select></label>
+        </div>
+      </section>
+      <section className="card">
+        <h3><Icon n="upload" s={16} /> Neuen Stick einrichten</h3>
+        <p className="mut small">Im Terminal, von der Festplatte aus gestartet (nicht vom Stick): formatiert den Stick (exFAT) und installiert das Programm darauf. Zeigt vorher den Inhalt an und verlangt eine ausdrückliche Bestätigung.</p>
+        <pre>./usbvault-linux.com setup --list      # nur anzeigen{'\n'}./usbvault-linux.com setup --dry-run   # Trockenlauf{'\n'}./usbvault-linux.com setup</pre>
+      </section>
+    </div>
+  )
+}
+
+export function Audit({ items, open }: { items: Item[]; open: (id: string) => void }) {
+  const pw = useMemo(() => items.filter(i => i.kind === 'password'), [items])
+  const weak = pw.filter(i => i.secret && strength(i.secret).score < 0.4)
+  const counts = new Map<string, number>()
+  pw.forEach(i => i.secret && counts.set(i.secret, (counts.get(i.secret) ?? 0) + 1))
+  const reused = pw.filter(i => i.secret && (counts.get(i.secret) ?? 0) > 1)
+  const empty = pw.filter(i => !i.secret)
+  const old = pw.filter(i => i.secret && Date.now() / 1000 - i.ts > 365 * 86400)
+  const noTotp = pw.filter(i => i.secret && !i.totp)
+  const groups: [string, string, Item[]][] = [
+    ['Schwache Passwörter', 'bad', weak], ['Mehrfach verwendet', 'bad', reused], ['Ohne Passwort', 'warn', empty],
+    ['Älter als 1 Jahr', 'warn', old], ['Ohne 2FA-Code', 'mut', noTotp],
+  ]
+  const score = pw.length ? Math.max(0, Math.round(100 - (100 * (new Set([...weak, ...reused, ...empty]).size)) / pw.length)) : 100
+  return (
+    <div className="panel scroll">
+      <h2>Sicherheitscheck</h2>
+      <div className="card score">
+        <div className="ring" style={{ ['--p' as string]: score }}><b>{score}</b></div>
+        <div><b>{pw.length ? (score >= 80 ? 'Gut aufgestellt' : score >= 50 ? 'Verbesserungswürdig' : 'Handlungsbedarf') : 'Noch keine Passwörter'}</b>
+          <p className="mut small">Geprüft wird nur lokal in deinem Browser. Nichts wird gesendet.</p></div>
+      </div>
+      {groups.map(([t, tone, list]) => (
+        <section className="card" key={t}>
+          <h3 className={tone}><Icon n={list.length && tone !== 'mut' ? 'warn' : 'check'} s={16} /> {t} <span className="badge">{list.length}</span></h3>
+          {list.length === 0 ? <p className="mut small">Alles in Ordnung.</p> : list.map(i => (
+            <button key={i.id} className="line" onClick={() => open(i.id)}><Icon n="key" s={15} /> {i.name}<small>{i.user}</small></button>
+          ))}
+        </section>
+      ))}
+    </div>
+  )
+}

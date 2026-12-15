@@ -1,15 +1,37 @@
 // usbvault: portabler, verschlüsselter Tresor (Passwörter, Texte, Bilder, beliebige Dateien/ZIPs).
-// Läuft als lokaler Webserver auf 127.0.0.1, Daten liegen verschlüsselt in ./vault neben dem Programm.
-use argon2::Argon2;
+// Läuft als lokaler Webserver auf 127.0.0.1, Daten liegen komprimiert + verschlüsselt in ./vault neben dem Programm.
+//
+// Kryptografie (alles symmetrisch, 256 Bit → quantenresistent; Grover lässt ≥128 Bit übrig, kein RSA/ECC):
+//   Passwort --Argon2id--> KEK --entschlüsselt--> Vault-Key (zufällig, 32 Byte) --XChaCha20-Poly1305--> Index + Blobs
+//   Recovery-Key (zufällig, 32 Byte) entschlüsselt denselben Vault-Key → Passwort ändern/vergessen ohne Datenverlust.
+mod setup;
+
+use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
-    ChaCha20Poly1305, KeyInit,
+    KeyInit, XChaCha20Poly1305,
     aead::{Aead, Payload},
 };
+use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 use serde::{Deserialize, Serialize};
-use std::{fs, io::Cursor, path::PathBuf, process::Command};
+use std::{
+    fs,
+    io::{Cursor, Read, Write},
+    path::PathBuf,
+    process::Command,
+};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 type Resp = Response<Cursor<Vec<u8>>>;
+type Key = [u8; 32];
+
+// Argon2id: 128 MiB, 3 Durchläufe, 2 Lanes (Tests: winzig, sonst zu langsam im Debug-Build)
+const KDF: (u32, u32, u32) = if cfg!(test) {
+    (8, 1, 1)
+} else {
+    (131_072, 3, 2)
+};
+const MAX_SMALL: usize = 64 * 1024; // Passwort/JSON
+const MAX_BLOB: usize = 1 << 30; // shortcut: 1 GiB pro Datei, da komplett im RAM; bei Bedarf Streaming einbauen
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 struct Item {
@@ -26,29 +48,53 @@ struct Item {
     #[serde(default)]
     note: String,
     #[serde(default)]
-    size: u64,
+    tags: String,
+    #[serde(default)]
+    totp: String, // Base32-Secret für 2FA-Codes
+    #[serde(default)]
+    fav: bool,
+    #[serde(default)]
+    size: u64, // Originalgröße
+    #[serde(default)]
+    stored: u64, // Größe auf dem Stick (komprimiert + verschlüsselt)
     #[serde(default)]
     ts: u64,
 }
 
+/// Unverschlüsselter Header (enthält nur Verpackungen des Vault-Keys, keine Geheimnisse im Klartext).
+#[derive(Serialize, Deserialize)]
+struct Header2 {
+    v: u32,
+    m: u32,
+    t: u32,
+    p: u32,
+    salt: String,
+    wrap: String,     // Vault-Key unter KEK(Passwort)
+    rec_wrap: String, // Vault-Key unter Recovery-Key
+}
+
 struct St {
     dir: PathBuf,
-    key: Option<[u8; 32]>,
+    key: Option<Key>,
     token: String,
     items: Vec<Item>,
     port: u16,
 }
 
+fn rand_bytes<const N: usize>() -> [u8; N] {
+    let mut b = [0u8; N];
+    getrandom::fill(&mut b).expect("kein Zufall verfügbar");
+    b
+}
 fn rand_hex(n: usize) -> String {
     let mut b = vec![0u8; n];
     getrandom::fill(&mut b).expect("kein Zufall verfügbar");
     hex::encode(b)
 }
 
-fn seal(key: &[u8; 32], aad: &str, data: &[u8]) -> Vec<u8> {
-    let mut nonce = [0u8; 12];
-    getrandom::fill(&mut nonce).expect("kein Zufall verfügbar");
-    let c = ChaCha20Poly1305::new_from_slice(key).unwrap();
+fn seal(key: &Key, aad: &str, data: &[u8]) -> Vec<u8> {
+    let nonce = rand_bytes::<24>(); // 192-Bit-Nonce: zufällig sicher
+    let c = XChaCha20Poly1305::new_from_slice(key).unwrap();
     let mut out = nonce.to_vec();
     out.extend(
         c.encrypt(
@@ -63,13 +109,13 @@ fn seal(key: &[u8; 32], aad: &str, data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn open(key: &[u8; 32], aad: &str, data: &[u8]) -> Option<Vec<u8>> {
-    if data.len() < 12 + 16 {
+fn open(key: &Key, aad: &str, data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 24 + 16 {
         return None;
     }
-    let (n, ct) = data.split_at(12);
-    let nonce: [u8; 12] = n.try_into().ok()?;
-    let c = ChaCha20Poly1305::new_from_slice(key).ok()?;
+    let (n, ct) = data.split_at(24);
+    let nonce: [u8; 24] = n.try_into().ok()?;
+    let c = XChaCha20Poly1305::new_from_slice(key).ok()?;
     c.decrypt(
         &nonce.into(),
         Payload {
@@ -80,12 +126,14 @@ fn open(key: &[u8; 32], aad: &str, data: &[u8]) -> Option<Vec<u8>> {
     .ok()
 }
 
-fn derive(pw: &[u8], salt: &[u8]) -> [u8; 32] {
+fn kdf(pw: &[u8], salt: &[u8], (m, t, p): (u32, u32, u32)) -> Key {
+    let a = Argon2::new(
+        Algorithm::Argon2id,
+        Version::V0x13,
+        Params::new(m, t, p, Some(32)).expect("argon2-params"),
+    );
     let mut k = [0u8; 32];
-    // shortcut: Argon2-Defaults (19 MiB, t=2), bei Bedarf auf 64+ MiB erhöhen
-    Argon2::default()
-        .hash_password_into(pw, salt, &mut k)
-        .expect("argon2");
+    a.hash_password_into(pw, salt, &mut k).expect("argon2");
     k
 }
 
@@ -93,6 +141,45 @@ fn atomic_write(p: &PathBuf, data: &[u8]) -> std::io::Result<()> {
     let tmp = p.with_extension("tmp");
     fs::write(&tmp, data)?;
     fs::rename(&tmp, p)
+}
+
+fn ext(name: &str) -> String {
+    name.rsplit('.').next().unwrap_or("").to_lowercase()
+}
+
+/// Blob-Klartext = 1 Byte Flag (0 roh, 1 deflate) + Daten. Bereits komprimierte Formate werden nicht erneut gepackt.
+fn pack(name: &str, data: &[u8]) -> Vec<u8> {
+    let skip = [
+        "zip", "gz", "xz", "7z", "rar", "zst", "bz2", "jpg", "jpeg", "png", "gif", "webp", "mp3",
+        "mp4", "webm", "ogg", "mkv", "avif",
+    ];
+    if !skip.contains(&ext(name).as_str()) {
+        let mut e = DeflateEncoder::new(Vec::new(), Compression::new(4));
+        if e.write_all(data).is_ok() {
+            if let Ok(c) = e.finish() {
+                if c.len() < data.len() {
+                    return [&[1u8][..], &c].concat();
+                }
+            }
+        }
+    }
+    [&[0u8][..], data].concat()
+}
+
+fn unpack(buf: &[u8]) -> Option<Vec<u8>> {
+    match buf.first()? {
+        0 => Some(buf[1..].to_vec()),
+        1 => {
+            let mut out = Vec::new();
+            DeflateDecoder::new(&buf[1..]).read_to_end(&mut out).ok()?;
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn hdr_name(dir: &std::path::Path) -> PathBuf {
+    dir.join("vault.json")
 }
 
 impl St {
@@ -103,54 +190,116 @@ impl St {
             .expect("index schreiben");
     }
 
-    /// Legt den Tresor an (falls neu) oder entsperrt ihn. false = falsches Passwort.
-    fn unlock(&mut self, pw: &str) -> bool {
-        let salt_p = self.dir.join("salt");
-        let idx_p = self.dir.join("index.enc");
+    fn header(&self) -> Option<Header2> {
+        serde_json::from_slice(&fs::read(hdr_name(&self.dir)).ok()?).ok()
+    }
+
+    fn write_header(&self, h: &Header2) {
+        atomic_write(&hdr_name(&self.dir), &serde_json::to_vec_pretty(h).unwrap())
+            .expect("header schreiben");
+    }
+
+    /// Neues Passwort um den Vault-Key wickeln (neues Salt, aktuelle KDF-Parameter).
+    fn rewrap(&self, vk: &Key, pw: &str, rec_wrap: String) {
+        let salt = rand_bytes::<16>();
+        let kek = kdf(pw.as_bytes(), &salt, KDF);
+        self.write_header(&Header2 {
+            v: 2,
+            m: KDF.0,
+            t: KDF.1,
+            p: KDF.2,
+            salt: hex::encode(salt),
+            wrap: hex::encode(seal(&kek, "vk", vk)),
+            rec_wrap,
+        });
+    }
+
+    /// Legt einen neuen Tresor an und liefert den Recovery-Key (wird nur dieses eine Mal angezeigt).
+    fn create(&mut self, pw: &str) -> String {
         fs::create_dir_all(&self.dir).expect("vault-Ordner");
-        if !idx_p.exists() {
-            if pw.is_empty() {
-                return false;
-            }
-            let mut salt = [0u8; 16];
-            getrandom::fill(&mut salt).unwrap();
-            fs::write(&salt_p, salt).unwrap();
-            self.key = Some(derive(pw.as_bytes(), &salt));
-            self.items.clear();
-            self.save_index();
-            return true;
-        }
-        let Ok(salt) = fs::read(&salt_p) else {
-            return false;
-        };
-        let key = derive(pw.as_bytes(), &salt);
-        let Some(plain) = open(&key, "index", &fs::read(&idx_p).unwrap_or_default()) else {
-            std::thread::sleep(std::time::Duration::from_millis(800));
-            return false;
-        };
-        let Ok(items) = serde_json::from_slice(&plain) else {
+        let (vk, rk) = (rand_bytes::<32>(), rand_bytes::<32>());
+        self.rewrap(&vk, pw, hex::encode(seal(&rk, "vk-rec", &vk)));
+        self.key = Some(vk);
+        self.items.clear();
+        self.save_index();
+        hex::encode(rk)
+    }
+
+    fn load(&mut self, vk: Key) -> bool {
+        let raw = fs::read(self.dir.join("index.enc")).unwrap_or_default();
+        let Some(items) = open(&vk, "index", &raw).and_then(|p| serde_json::from_slice(&p).ok())
+        else {
             return false;
         };
         self.items = items;
-        self.key = Some(key);
+        self.key = Some(vk);
+        true
+    }
+
+    fn vault_key(&self, pw: &str) -> Option<Key> {
+        let h = self.header()?;
+        let kek = kdf(pw.as_bytes(), &hex::decode(&h.salt).ok()?, (h.m, h.t, h.p));
+        open(&kek, "vk", &hex::decode(&h.wrap).ok()?)?
+            .try_into()
+            .ok()
+    }
+
+    fn unlock(&mut self, pw: &str) -> bool {
+        let ok = self.vault_key(pw).is_some_and(|vk| self.load(vk));
+        if !ok {
+            std::thread::sleep(std::time::Duration::from_millis(800)); // Bremse gegen Raten
+        }
+        ok
+    }
+
+    fn change_password(&self, old: &str, new: &str) -> bool {
+        let (Some(vk), Some(h)) = (self.vault_key(old), self.header()) else {
+            return false;
+        };
+        if new.chars().count() < 8 || Some(vk) != self.key {
+            return false;
+        }
+        self.rewrap(&vk, new, h.rec_wrap);
+        true
+    }
+
+    /// Passwort vergessen: Recovery-Key entschlüsselt den Vault-Key, dann wird ein neues Passwort gesetzt.
+    fn recover(&mut self, rk_text: &str, new_pw: &str) -> bool {
+        let hexd: String = rk_text.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+        let (Some(h), Ok(rk)) = (self.header(), hex::decode(hexd)) else {
+            return false;
+        };
+        let Ok(rk) = Key::try_from(rk) else {
+            return false;
+        };
+        let Some(vk) = hex::decode(&h.rec_wrap)
+            .ok()
+            .and_then(|w| open(&rk, "vk-rec", &w))
+            .and_then(|v| Key::try_from(v).ok())
+        else {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            return false;
+        };
+        if new_pw.chars().count() < 8 || !self.load(vk) {
+            return false;
+        }
+        self.rewrap(&vk, new_pw, h.rec_wrap);
         true
     }
 }
 
 fn reply(code: u16, ctype: &str, body: Vec<u8>) -> Resp {
     let mut r = Response::from_data(body).with_status_code(code);
+    let csp = if ctype.starts_with("text/html") {
+        "default-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'"
+    } else {
+        "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'"
+    };
     for (k, v) in [
         ("Content-Type", ctype),
         ("Cache-Control", "no-store"),
         ("X-Content-Type-Options", "nosniff"),
-        (
-            "Content-Security-Policy",
-            if ctype.starts_with("text/html") {
-                "default-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'"
-            } else {
-                "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'"
-            },
-        ),
+        ("Content-Security-Policy", csp),
     ] {
         r.add_header(Header::from_bytes(k, v).unwrap());
     }
@@ -160,15 +309,12 @@ fn reply(code: u16, ctype: &str, body: Vec<u8>) -> Resp {
 fn json<T: Serialize>(v: &T) -> Resp {
     reply(200, "application/json", serde_json::to_vec(v).unwrap())
 }
+fn text(code: u16, s: &str) -> Resp {
+    reply(code, "text/plain", s.as_bytes().to_vec())
+}
 
 fn mime(name: &str) -> &'static str {
-    match name
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_lowercase()
-        .as_str()
-    {
+    match ext(name).as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
@@ -183,34 +329,40 @@ fn mime(name: &str) -> &'static str {
     }
 }
 
+fn header_val(rq: &Request, name: &'static str) -> String {
+    rq.headers()
+        .iter()
+        .find(|h| h.field.equiv(name))
+        .map(|h| h.value.as_str().to_string())
+        .unwrap_or_default()
+}
+
 fn cookie_token(rq: &Request, port: u16) -> Option<String> {
-    let h = rq.headers().iter().find(|h| h.field.equiv("Cookie"))?;
     let pre = format!("t{port}=");
-    h.value
-        .as_str()
+    header_val(rq, "Cookie")
         .split(';')
         .find_map(|p| p.trim().strip_prefix(pre.as_str()).map(String::from))
 }
 
-const MAX_SMALL: usize = 64 * 1024; // Passwort/JSON
-const MAX_BLOB: usize = 1 << 30; // shortcut: 1 GiB pro Datei, da komplett im RAM; bei Bedarf Streaming einbauen
-
 fn body(rq: &mut Request) -> Vec<u8> {
     let mut b = Vec::new();
-    let _ = rq.as_reader().read_to_end(&mut b); // shortcut: ganze Datei im RAM, ok bis ein paar 100 MB
+    let _ = rq.as_reader().read_to_end(&mut b); // Länge wurde in handle() begrenzt
     b
+}
+
+#[derive(Deserialize)]
+struct Pair {
+    #[serde(default)]
+    a: String,
+    #[serde(default)]
+    b: String,
 }
 
 fn handle(st: &mut St, rq: &mut Request) -> Resp {
     // Schutz gegen DNS-Rebinding: nur echte Loopback-Hosts
-    let host = rq
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv("Host"))
-        .map(|h| h.value.as_str().to_string())
-        .unwrap_or_default();
+    let host = header_val(rq, "Host");
     if host != format!("127.0.0.1:{}", st.port) && host != format!("localhost:{}", st.port) {
-        return reply(403, "text/plain", b"host".to_vec());
+        return text(403, "host");
     }
     let method = rq.method().clone();
     let url = rq.url().split('?').next().unwrap_or("").to_string();
@@ -218,14 +370,8 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
 
     if method != Method::Get {
         // CSRF: Browser senden bei Schreibzugriffen immer Origin; nur unsere eigene Seite ist erlaubt
-        let origin = rq
-            .headers()
-            .iter()
-            .find(|h| h.field.equiv("Origin"))
-            .map(|h| h.value.as_str().to_string())
-            .unwrap_or_default();
-        if origin != format!("http://{host}") {
-            return reply(403, "text/plain", b"origin".to_vec());
+        if header_val(rq, "Origin") != format!("http://{host}") {
+            return text(403, "origin");
         }
         // Größenlimit schon vor dem Lesen (auch vor dem Login); chunked wird abgelehnt, fehlende Länge = kein Body
         let max = if method == Method::Put && parts.len() == 3 && parts[1] == "blob" {
@@ -238,9 +384,27 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
             .iter()
             .any(|h| h.field.equiv("Transfer-Encoding"));
         if chunked || rq.body_length().is_some_and(|n| n > max) {
-            return reply(413, "text/plain", b"zu gross".to_vec());
+            return text(413, "zu gross");
         }
     }
+
+    let session = |st: &St, rq: &Request| {
+        st.key.is_some() && cookie_token(rq, st.port).as_deref() == Some(st.token.as_str())
+    };
+    let start_session = |st: &mut St, mut r: Resp| {
+        st.token = rand_hex(16);
+        r.add_header(
+            Header::from_bytes(
+                "Set-Cookie",
+                format!(
+                    "t{}={}; HttpOnly; SameSite=Strict; Path=/",
+                    st.port, st.token
+                ),
+            )
+            .unwrap(),
+        );
+        r
+    };
 
     match (&method, parts.as_slice()) {
         (Method::Get, [""]) => {
@@ -251,40 +415,48 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
             );
         }
         (Method::Get, ["api", "state"]) => {
-            let unlocked =
-                st.key.is_some() && cookie_token(rq, st.port).as_deref() == Some(st.token.as_str());
-            return json(
-                &serde_json::json!({ "exists": st.dir.join("index.enc").exists(), "unlocked": unlocked }),
-            );
+            return json(&serde_json::json!({
+                "exists": hdr_name(&st.dir).exists(),
+                "legacy": st.dir.join("salt").exists() && !hdr_name(&st.dir).exists(),
+                "unlocked": session(st, rq),
+            }));
         }
         (Method::Post, ["api", "unlock"]) => {
             let pw = String::from_utf8_lossy(&body(rq)).to_string();
-            if !st.unlock(&pw) {
-                return reply(403, "text/plain", b"falsches Passwort".to_vec());
+            if st.dir.join("salt").exists() && !hdr_name(&st.dir).exists() {
+                return text(409, "Alter Tresor (v1) – bitte Ordner vault/ umbenennen");
             }
-            st.token = rand_hex(16);
-            let mut r = reply(200, "text/plain", b"ok".to_vec());
-            r.add_header(
-                Header::from_bytes(
-                    "Set-Cookie",
-                    format!(
-                        "t{}={}; HttpOnly; SameSite=Strict; Path=/",
-                        st.port, st.token
-                    ),
-                )
-                .unwrap(),
-            );
-            return r;
+            let rec = if hdr_name(&st.dir).exists() {
+                if !st.unlock(&pw) {
+                    return text(403, "falsches Passwort");
+                }
+                None
+            } else {
+                if pw.chars().count() < 8 {
+                    return text(400, "Passwort zu kurz (min. 8 Zeichen)");
+                }
+                Some(st.create(&pw))
+            };
+            return start_session(st, json(&serde_json::json!({ "recovery": rec })));
+        }
+        (Method::Post, ["api", "recover"]) => {
+            let Ok(p) = serde_json::from_slice::<Pair>(&body(rq)) else {
+                return text(400, "json");
+            };
+            if !st.recover(&p.a, &p.b) {
+                return text(403, "Recovery-Key ungültig");
+            }
+            return start_session(st, text(200, "ok"));
         }
         _ => {}
     }
 
     // alles Weitere nur mit gültigem Token
     let Some(key) = st.key else {
-        return reply(401, "text/plain", b"gesperrt".to_vec());
+        return text(401, "gesperrt");
     };
-    if cookie_token(rq, st.port).as_deref() != Some(st.token.as_str()) {
-        return reply(401, "text/plain", b"gesperrt".to_vec());
+    if !session(st, rq) {
+        return text(401, "gesperrt");
     }
 
     match (&method, parts.as_slice()) {
@@ -292,18 +464,42 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
             st.key = None;
             st.items.clear();
             st.token.clear();
-            reply(200, "text/plain", b"ok".to_vec())
+            text(200, "ok")
+        }
+        (Method::Post, ["api", "passwd"]) => {
+            let Ok(p) = serde_json::from_slice::<Pair>(&body(rq)) else {
+                return text(400, "json");
+            };
+            if st.change_password(&p.a, &p.b) {
+                text(200, "ok")
+            } else {
+                text(403, "Altes Passwort falsch oder neues zu kurz")
+            }
+        }
+        (Method::Get, ["api", "info"]) => {
+            let h = st.header();
+            let (orig, stored) = st
+                .items
+                .iter()
+                .filter(|i| i.kind != "password")
+                .fold((0u64, 0u64), |(o, s), i| (o + i.size, s + i.stored));
+            json(&serde_json::json!({
+                "cipher": "XChaCha20-Poly1305 (256 Bit)",
+                "kdf": h.map(|h| format!("Argon2id {} MiB, t={}, p={}", h.m / 1024, h.t, h.p)),
+                "items": st.items.len(), "orig": orig, "stored": stored,
+            }))
         }
         (Method::Get, ["api", "items"]) => json(&st.items),
         (Method::Post, ["api", "item"]) => {
             let Ok(mut it) = serde_json::from_slice::<Item>(&body(rq)) else {
-                return reply(400, "text/plain", b"json".to_vec());
+                return text(400, "json");
             };
             if !["password", "text", "file"].contains(&it.kind.as_str()) {
-                return reply(400, "text/plain", b"kind".to_vec());
+                return text(400, "kind");
             }
             it.id = rand_hex(8);
             it.size = 0;
+            it.stored = 0;
             it.ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -314,35 +510,38 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
         }
         (Method::Put, ["api", "item", id]) => {
             let Ok(n) = serde_json::from_slice::<Item>(&body(rq)) else {
-                return reply(400, "text/plain", b"json".to_vec());
+                return text(400, "json");
             };
             let Some(it) = st.items.iter_mut().find(|i| i.id == *id) else {
-                return reply(404, "text/plain", b"nf".to_vec());
+                return text(404, "nf");
             };
-            (it.name, it.user, it.secret, it.url, it.note) =
-                (n.name, n.user, n.secret, n.url, n.note);
+            (
+                it.name, it.user, it.secret, it.url, it.note, it.tags, it.totp, it.fav,
+            ) = (
+                n.name, n.user, n.secret, n.url, n.note, n.tags, n.totp, n.fav,
+            );
             let out = it.clone();
             st.save_index();
             json(&out)
         }
         (Method::Delete, ["api", "item", id]) => {
             let Some(pos) = st.items.iter().position(|i| i.id == *id) else {
-                return reply(404, "text/plain", b"nf".to_vec());
+                return text(404, "nf");
             };
             let it = st.items.remove(pos);
             let _ = fs::remove_file(st.dir.join(format!("{}.bin", it.id)));
             st.save_index();
-            reply(200, "text/plain", b"ok".to_vec())
+            text(200, "ok")
         }
         (Method::Get, ["api", "blob", id]) => {
             // id kommt nur aus dem Index → kein Path-Traversal möglich
             let Some(it) = st.items.iter().find(|i| i.id == *id) else {
-                return reply(404, "text/plain", b"nf".to_vec());
+                return text(404, "nf");
             };
             let data = match fs::read(st.dir.join(format!("{}.bin", it.id))) {
-                Ok(raw) => match open(&key, &it.id, &raw) {
+                Ok(raw) => match open(&key, &it.id, &raw).and_then(|p| unpack(&p)) {
                     Some(d) => d,
-                    None => return reply(500, "text/plain", b"korrupt".to_vec()),
+                    None => return text(500, "korrupt"),
                 },
                 Err(_) => Vec::new(), // neues, noch leeres Item
             };
@@ -351,19 +550,19 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
         (Method::Put, ["api", "blob", id]) => {
             let data = body(rq);
             let Some(it) = st.items.iter_mut().find(|i| i.id == *id) else {
-                return reply(404, "text/plain", b"nf".to_vec());
+                return text(404, "nf");
             };
-            it.size = data.len() as u64;
-            let p = st.dir.join(format!("{}.bin", it.id));
-            atomic_write(&p, &seal(&key, &it.id, &data)).expect("blob schreiben");
+            let sealed = seal(&key, &it.id, &pack(&it.name, &data));
+            atomic_write(&st.dir.join(format!("{}.bin", it.id)), &sealed).expect("blob schreiben");
+            (it.size, it.stored) = (data.len() as u64, sealed.len() as u64);
             st.save_index();
-            reply(200, "text/plain", b"ok".to_vec())
+            text(200, "ok")
         }
-        _ => reply(404, "text/plain", b"nf".to_vec()),
+        _ => text(404, "nf"),
     }
 }
 
-fn main() {
+fn serve() {
     let dir = std::env::var("USBVAULT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
@@ -399,18 +598,42 @@ fn main() {
     }
 }
 
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("setup") => setup::run(&args[2..]),
+        Some("-h" | "--help") => println!(
+            "usbvault            Tresor starten\nusbvault setup      USB-Stick formatieren (exFAT) und Programm darauf installieren\nusbvault setup --list      nur USB-Sticks anzeigen\nusbvault setup --dry-run   alles zeigen, nichts ändern"
+        ),
+        _ => serve(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn mk(dir: &PathBuf) -> St {
+        St {
+            dir: dir.clone(),
+            key: None,
+            token: String::new(),
+            items: vec![],
+            port: 0,
+        }
+    }
+    fn tmp() -> PathBuf {
+        std::env::temp_dir().join(format!("uv-test-{}", rand_hex(4)))
+    }
+
     #[test]
     fn seal_roundtrip_and_tamper() {
-        let k = derive(b"pw", b"0123456789abcdef");
+        let k = kdf(b"pw", b"0123456789abcdef", KDF);
         let ct = seal(&k, "a", b"geheim");
         assert_eq!(open(&k, "a", &ct).unwrap(), b"geheim");
         assert!(open(&k, "b", &ct).is_none(), "falsche AAD");
         assert!(
-            open(&derive(b"x", b"0123456789abcdef"), "a", &ct).is_none(),
+            open(&kdf(b"x", b"0123456789abcdef", KDF), "a", &ct).is_none(),
             "falscher Key"
         );
         let mut bad = ct.clone();
@@ -419,17 +642,22 @@ mod tests {
     }
 
     #[test]
-    fn unlock_create_then_reopen() {
-        let dir = std::env::temp_dir().join(format!("uv-test-{}", rand_hex(4)));
-        let mk = || St {
-            dir: dir.clone(),
-            key: None,
-            token: String::new(),
-            items: vec![],
-            port: 0,
-        };
-        let mut a = mk();
-        assert!(a.unlock("master"));
+    fn pack_roundtrip_and_skip() {
+        let text = vec![b'a'; 10_000];
+        let p = pack("x.txt", &text);
+        assert_eq!(p[0], 1);
+        assert!(p.len() < 200);
+        assert_eq!(unpack(&p).unwrap(), text);
+        assert_eq!(pack("x.zip", &text)[0], 0, "zip wird nicht erneut gepackt");
+        assert_eq!(unpack(&pack("x.zip", b"abc")).unwrap(), b"abc");
+        assert!(unpack(&[7, 1, 2]).is_none());
+    }
+
+    #[test]
+    fn create_unlock_change_recover() {
+        let dir = tmp();
+        let mut a = mk(&dir);
+        let rec = a.create("master-pw-1");
         a.items.push(Item {
             id: "1".into(),
             kind: "text".into(),
@@ -437,10 +665,34 @@ mod tests {
             ..Default::default()
         });
         a.save_index();
-        let mut b = mk();
+
+        let mut b = mk(&dir);
         assert!(!b.unlock("falsch"));
-        assert!(b.unlock("master"));
+        assert!(b.unlock("master-pw-1"));
         assert_eq!(b.items.len(), 1);
+
+        // Passwort ändern: altes muss stimmen, neues wirkt, Daten bleiben
+        assert!(!b.change_password("falsch", "neues-pw-123"));
+        assert!(!b.change_password("master-pw-1", "kurz"));
+        assert!(b.change_password("master-pw-1", "neues-pw-123"));
+        let mut c = mk(&dir);
+        assert!(!c.unlock("master-pw-1"));
+        assert!(c.unlock("neues-pw-123"));
+        assert_eq!(c.items.len(), 1);
+
+        // Recovery-Key (auch mit Bindestrichen) setzt ein neues Passwort
+        let grouped = rec
+            .as_bytes()
+            .chunks(8)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("-");
+        let mut d = mk(&dir);
+        assert!(!d.recover("00", "egal-egal-1"));
+        assert!(d.recover(&grouped, "dritt-pw-456"));
+        let mut e = mk(&dir);
+        assert!(e.unlock("dritt-pw-456"));
+        assert_eq!(e.items.len(), 1);
         let _ = fs::remove_dir_all(dir);
     }
 }
