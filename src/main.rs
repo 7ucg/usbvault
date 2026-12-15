@@ -895,27 +895,37 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                         );
                     }
                     let c = bw_cli(st);
+                    // --hostname 127.0.0.1: ohne Angabe lauscht bw serve auf "localhost", das Node oft nur als IPv6 ([::1]) bindet
                     match bw::command(&c, &data)
-                        .args(["serve", "--port", &r.port.to_string()])
+                        .args([
+                            "serve",
+                            "--hostname",
+                            "127.0.0.1",
+                            "--port",
+                            &r.port.to_string(),
+                        ])
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .spawn()
                     {
-                        Ok(child) => {
-                            st.bw_child = Some(child);
-                            std::thread::sleep(std::time::Duration::from_millis(1500));
-                            // Endet bw sofort wieder (nicht angemeldet, Port belegt, …), nicht "gestartet" melden
-                            if st
-                                .bw_child
-                                .as_mut()
-                                .is_some_and(|c| c.try_wait().ok().flatten().is_some())
-                            {
-                                st.bw_child = None;
-                                return fail("bw serve hat sich sofort beendet (nicht angemeldet oder Port belegt?). Melde dich zuerst mit dem API-Schlüssel an.".into());
+                        Ok(mut child) => match bw::wait_listening(
+                            r.port,
+                            &mut child,
+                            std::time::Duration::from_secs(25),
+                        ) {
+                            Ok(()) => {
+                                st.bw_child = Some(child);
+                                json(&serde_json::json!({ "started": true }))
                             }
-                            json(&serde_json::json!({ "started": true }))
-                        }
+                            Err(e) => {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                fail(format!(
+                                    "{e} Melde dich zuerst an (API-Schlüssel, E-Mail + Passwort oder SSO)."
+                                ))
+                            }
+                        },
                         Err(_) => fail(bw_missing()),
                     }
                 }

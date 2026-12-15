@@ -229,6 +229,33 @@ impl PwSession {
     }
 }
 
+/// Wartet, bis `bw serve` auf 127.0.0.1:`port` antwortet (bis `timeout`). Endet der Prozess vorher, ist das ein Fehler.
+pub fn wait_listening(
+    port: u16,
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<(), String> {
+    let end = std::time::Instant::now() + timeout;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    loop {
+        if let Ok(Some(_)) = child.try_wait() {
+            return Err(
+                "bw serve hat sich sofort beendet (nicht angemeldet oder Port belegt?).".into(),
+            );
+        }
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= end {
+            return Err(format!(
+                "bw serve hat nach {} s nicht auf 127.0.0.1:{port} geantwortet.",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
 // ---------- Anmeldezustand von bw sichern/wiederherstellen (landet verschlüsselt im Tresor) ----------
 
 /// Packt alle Dateien (flach) des bw-Datenordners in ein JSON {name: hex}. Höchstens 20 MB.
@@ -311,7 +338,7 @@ pub fn call(
 ) -> Result<(u16, String), String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-        .map_err(|_| format!("`bw serve` ist auf Port {port} nicht erreichbar. Starte es (bw serve --port {port}) und versuche es erneut."))?;
+        .map_err(|_| format!("`bw serve` ist auf Port {port} nicht erreichbar. Starte es mit: bw serve --hostname 127.0.0.1 --port {port} (ohne --hostname lauscht es oft nur auf IPv6 und ist dann nicht erreichbar)."))?;
     // Erst den Besitzer genau dieser Verbindung prüfen, dann senden: kein Passwort an einen Prozess eines anderen Benutzers
     let client_port = s.local_addr().map(|a| a.port()).unwrap_or(0);
     if !crate::peer::peer_is_me(port, client_port, Duration::from_secs(2)) {
@@ -508,6 +535,32 @@ mod tests {
         }
         assert!(!t.join("evil").exists());
         let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_listening_detects_late_listener_and_dead_process() {
+        use std::net::TcpListener;
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let mut alive = Command::new("sleep").arg("5").spawn().unwrap();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600)); // bw braucht einen Moment, bis es lauscht
+            let l = TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let _ = l.accept();
+        });
+        assert!(wait_listening(port, &mut alive, Duration::from_secs(5)).is_ok());
+        let _ = alive.kill();
+        let _ = alive.wait();
+        drop(t);
+        let mut dead = Command::new("true").spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            wait_listening(1, &mut dead, Duration::from_secs(1))
+                .unwrap_err()
+                .contains("beendet")
+        );
     }
 
     #[test]
