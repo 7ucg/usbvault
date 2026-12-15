@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Detail from './Detail'
 import Icon from './Icon'
+import Import from './Import'
 import { Audit, Auth, Brand, Settings, type Prefs } from './Screens'
 import { api, fmtSize, getJson, store, tagsOf, type Item, type Kind } from './lib'
 
-type View = 'all' | 'fav' | Kind | 'audit' | 'settings' | `tag:${string}`
+type View = 'all' | 'fav' | Kind | 'audit' | 'settings' | 'import' | `tag:${string}`
 const KIND_ICON: Record<Kind, string> = { password: 'key', text: 'note', file: 'file' }
 const NAV: [View, string, string][] = [
   ['all', 'Alle Einträge', 'all'], ['fav', 'Favoriten', 'star'], ['password', 'Passwörter', 'key'], ['text', 'Notizen', 'note'], ['file', 'Dateien', 'file'],
@@ -76,7 +77,7 @@ function Vault({ prefs, setPrefs }: { prefs: Prefs; setPrefs: (p: Prefs) => void
 
   async function create(it: Partial<Item>) {
     const made: Item = await (await api('POST', '/api/item', JSON.stringify(it))).json()
-    await load(); setView(v => (v === 'audit' || v === 'settings' ? 'all' : v)); setSel(made.id)
+    await load(); setView(v => (v === 'audit' || v === 'settings' || v === 'import' ? 'all' : v)); setSel(made.id)
   }
   async function upload(files: FileList | File[]) {
     let last = ''
@@ -84,7 +85,7 @@ function Vault({ prefs, setPrefs }: { prefs: Prefs; setPrefs: (p: Prefs) => void
       const it: Item = await (await api('POST', '/api/item', JSON.stringify({ kind: 'file', name: f.name }))).json()
       await api('PUT', `/api/blob/${it.id}`, f); last = it.id
     }
-    await load(); if (last) { setSel(last); setView(v => (v === 'audit' || v === 'settings' ? 'all' : v)) }
+    await load(); if (last) { setSel(last); setView(v => (v === 'audit' || v === 'settings' || v === 'import' ? 'all' : v)) }
     say('Verschlüsselt gespeichert')
   }
 
@@ -103,8 +104,8 @@ function Vault({ prefs, setPrefs }: { prefs: Prefs; setPrefs: (p: Prefs) => void
       .sort((a, b) => Number(b.fav) - Number(a.fav) || a.name.localeCompare(b.name, 'de'))
   }, [items, q, view])
   const cur = items.find(i => i.id === sel) ?? null
-  const wide = view === 'audit' || view === 'settings'
-  const go = (v: View) => { setView(v); if (v !== 'audit' && v !== 'settings') setSel(null) }
+  const wide = view === 'audit' || view === 'settings' || view === 'import'
+  const go = (v: View) => { setView(v); if (v !== 'audit' && v !== 'settings' && v !== 'import') setSel(null) }
 
   return (
     <div className={`shell ${sel && !wide ? 'has-sel' : ''}`}
@@ -128,6 +129,7 @@ function Vault({ prefs, setPrefs }: { prefs: Prefs; setPrefs: (p: Prefs) => void
           ))}
         </div>
         <div className="navfoot">
+          <button className={`nav ${view === 'import' ? 'on' : ''}`} onClick={() => go('import')}><Icon n="download" s={17} /><span>Importieren</span></button>
           <button className={`nav ${view === 'audit' ? 'on' : ''}`} onClick={() => go('audit')}><Icon n="shield" s={17} /><span>Sicherheitscheck</span></button>
           <button className={`nav ${view === 'settings' ? 'on' : ''}`} onClick={() => go('settings')}><Icon n="gear" s={17} /><span>Einstellungen</span></button>
           <button className="nav lockbtn" onClick={lock}><Icon n="lock" s={17} /><span>Sperren</span></button>
@@ -135,6 +137,7 @@ function Vault({ prefs, setPrefs }: { prefs: Prefs; setPrefs: (p: Prefs) => void
       </nav>
 
       {view === 'audit' && <Audit items={items} open={id => { setView('all'); setSel(id) }} />}
+      {view === 'import' && <Import items={items} reload={load} say={say} openAudit={() => setView('audit')} />}
       {view === 'settings' && <Settings prefs={prefs} setPrefs={setPrefs} say={say} />}
 
       {!wide && <>

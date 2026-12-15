@@ -31,6 +31,7 @@ const KDF: (u32, u32, u32) = if cfg!(test) {
     (131_072, 3, 2)
 };
 const MAX_SMALL: usize = 64 * 1024; // Passwort/JSON
+const MAX_BULK: usize = 32 << 20; // Massen-Import (JSON-Liste)
 const MAX_BLOB: usize = 1 << 30; // shortcut: 1 GiB pro Datei, da komplett im RAM; bei Bedarf Streaming einbauen
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -350,6 +351,22 @@ fn body(rq: &mut Request) -> Vec<u8> {
     b
 }
 
+/// Eintrag beim Massen-Import; `content` ist der Inhalt einer Notiz (kind "text").
+#[derive(Deserialize)]
+struct Bulk {
+    #[serde(flatten)]
+    item: Item,
+    #[serde(default)]
+    content: Option<String>,
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 #[derive(Deserialize)]
 struct Pair {
     #[serde(default)]
@@ -374,10 +391,10 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
             return text(403, "origin");
         }
         // Größenlimit schon vor dem Lesen (auch vor dem Login); chunked wird abgelehnt, fehlende Länge = kein Body
-        let max = if method == Method::Put && parts.len() == 3 && parts[1] == "blob" {
-            MAX_BLOB
-        } else {
-            MAX_SMALL
+        let max = match (&method, parts.as_slice()) {
+            (Method::Put, [_, "blob", _]) => MAX_BLOB,
+            (Method::Post, ["api", "items"]) => MAX_BULK,
+            _ => MAX_SMALL,
         };
         let chunked = rq
             .headers()
@@ -490,6 +507,33 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
             }))
         }
         (Method::Get, ["api", "items"]) => json(&st.items),
+        (Method::Post, ["api", "items"]) => {
+            let Ok(list) = serde_json::from_slice::<Vec<Bulk>>(&body(rq)) else {
+                return text(400, "json");
+            };
+            if list.len() > 20_000 {
+                return text(413, "zu viele Einträge");
+            }
+            let ts = now();
+            let mut made = Vec::new();
+            for b in list {
+                let mut it = b.item;
+                if !["password", "text", "file"].contains(&it.kind.as_str()) || it.kind == "file" {
+                    continue; // Dateien nur über den normalen Upload
+                }
+                (it.id, it.size, it.stored, it.ts) = (rand_hex(8), 0, 0, ts);
+                if let (Some(c), "text") = (b.content, it.kind.as_str()) {
+                    let sealed = seal(&key, &it.id, &pack(&it.name, c.as_bytes()));
+                    atomic_write(&st.dir.join(format!("{}.bin", it.id)), &sealed)
+                        .expect("blob schreiben");
+                    (it.size, it.stored) = (c.len() as u64, sealed.len() as u64);
+                }
+                made.push(it);
+            }
+            st.items.extend(made.iter().cloned());
+            st.save_index(); // einmal für den ganzen Import
+            json(&made)
+        }
         (Method::Post, ["api", "item"]) => {
             let Ok(mut it) = serde_json::from_slice::<Item>(&body(rq)) else {
                 return text(400, "json");

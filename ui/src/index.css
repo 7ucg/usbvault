@@ -136,6 +136,17 @@ h3.bad { color: var(--bad); } h3.warn { color: var(--warn); } h3.mut { color: va
   background: radial-gradient(closest-side, var(--panel) 78%, transparent 80%), conic-gradient(var(--acc) calc(var(--p) * 1%), var(--line2) 0); }
 .ring b { font-size: 22px; }
 
+/* ---------- Import ---------- */
+.dropzone { display: grid; justify-items: center; gap: 8px; padding: 30px 16px; border: 2px dashed var(--line2); border-radius: var(--r); text-align: center; color: var(--mut); transition: border-color .15s, background .15s; }
+.dropzone.over { border-color: var(--acc); background: var(--acc-soft); color: var(--acc); }
+.dropzone b { color: var(--fg); }
+.tablewrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th { text-align: left; color: var(--mut); font-weight: 500; font-size: 12px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+td { padding: 8px; border-bottom: 1px solid var(--line); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+tr.dim { opacity: .45; }
+.ok-t { color: var(--ok); } .warn-t { color: var(--warn); display: flex; gap: 6px; align-items: center; }
+
 /* ---------- Overlays ---------- */
 .drop { position: fixed; inset: 0; z-index: 30; display: flex; align-items: center; justify-content: center; gap: 12px; font-size: 22px; font-weight: 650; pointer-events: none;
   background: color-mix(in srgb, var(--bg) 70%, transparent); backdrop-filter: blur(4px); border: 3px dashed var(--acc); color: var(--acc); }
