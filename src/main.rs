@@ -562,6 +562,12 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                 port: u16,
                 #[serde(default)]
                 password: String,
+                #[serde(default)]
+                client_id: String,
+                #[serde(default)]
+                client_secret: String,
+                #[serde(default)]
+                server: String,
             }
             let Ok(r) = serde_json::from_slice::<R>(&body(rq)) else {
                 return text(400, "json");
@@ -625,30 +631,88 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                     }
                     res
                 }
+                "cli" => {
+                    let c = bw_cli(st);
+                    let version = bw::command(&c, &bw_data(st))
+                        .arg("--version")
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+                    json(
+                        &serde_json::json!({ "found": version.is_some(), "bundled": c.bundled, "version": version, "path": c.path.display().to_string() }),
+                    )
+                }
+                "login" => {
+                    // Anmeldung ohne Terminal per persönlichem API-Schlüssel; die Zugangsdaten gehen nur als Umgebungsvariablen an bw
+                    if r.client_id.is_empty() || r.client_secret.is_empty() {
+                        return text(400, "client_id und client_secret erforderlich");
+                    }
+                    let c = bw_cli(st);
+                    let data = bw_data(st);
+                    if !r.server.is_empty() {
+                        if !bw::valid_server(&r.server) {
+                            return text(400, "Ungültige Server-Adresse (https://… erforderlich)");
+                        }
+                        let _ = bw::command(&c, &data)
+                            .args(["config", "server", &r.server])
+                            .output();
+                    }
+                    match bw::command(&c, &data)
+                        .args(["login", "--apikey", "--nointeraction"])
+                        .env("BW_CLIENTID", &r.client_id)
+                        .env("BW_CLIENTSECRET", &r.client_secret)
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                    {
+                        Ok(o) => {
+                            let msg = format!(
+                                "{}{}",
+                                String::from_utf8_lossy(&o.stdout),
+                                String::from_utf8_lossy(&o.stderr)
+                            );
+                            let msg = msg
+                                .lines()
+                                .map(str::trim)
+                                .find(|l| !l.is_empty())
+                                .unwrap_or("")
+                                .chars()
+                                .take(200)
+                                .collect::<String>();
+                            json(&serde_json::json!({ "ok": o.status.success(), "message": msg }))
+                        }
+                        Err(_) => fail(bw_missing()),
+                    }
+                }
                 "start" => {
                     if st.bw_child.is_some() {
                         return json(
                             &serde_json::json!({ "started": false, "message": "läuft bereits (von uns gestartet)" }),
                         );
                     }
-                    match Command::new("bw")
+                    let c = bw_cli(st);
+                    match bw::command(&c, &bw_data(st))
                         .args(["serve", "--port", &r.port.to_string()])
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .spawn()
                     {
-                        Ok(c) => {
-                            st.bw_child = Some(c);
+                        Ok(child) => {
+                            st.bw_child = Some(child);
                             std::thread::sleep(std::time::Duration::from_millis(1500));
                             // Endet bw sofort wieder (nicht angemeldet, Port belegt, …), nicht "gestartet" melden
-                            if st.bw_child.as_mut().is_some_and(|c| c.try_wait().ok().flatten().is_some()) {
+                            if st
+                                .bw_child
+                                .as_mut()
+                                .is_some_and(|c| c.try_wait().ok().flatten().is_some())
+                            {
                                 st.bw_child = None;
-                                return fail("bw serve hat sich sofort beendet (nicht angemeldet oder Port belegt?). Führe einmalig `bw login` aus.".into());
+                                return fail("bw serve hat sich sofort beendet (nicht angemeldet oder Port belegt?). Melde dich zuerst mit dem API-Schlüssel an.".into());
                             }
                             json(&serde_json::json!({ "started": true }))
                         }
-                        Err(_) => fail("Bitwarden-CLI (bw) nicht gefunden. Installation: bitwarden.com/help/cli".into()),
+                        Err(_) => fail(bw_missing()),
                     }
                 }
                 _ => text(404, "nf"),
@@ -820,6 +884,19 @@ fn probe(port: u16) -> Option<String> {
     s.read_to_string(&mut buf).ok()?;
     let j: serde_json::Value = serde_json::from_str(buf.split("\r\n\r\n").nth(1)?).ok()?;
     j["dir"].as_str().map(String::from)
+}
+
+fn bw_cli(st: &St) -> bw::Cli {
+    bw::find_cli(st.dir.parent())
+}
+fn bw_data(st: &St) -> PathBuf {
+    st.dir
+        .parent()
+        .map(|p| p.join("bw-data"))
+        .unwrap_or_else(|| st.dir.join("bw-data"))
+}
+fn bw_missing() -> String {
+    "Bitwarden-CLI (bw) nicht gefunden. Lege die offizielle Datei bw (Windows: bw.exe) in den Ordner usbvault/tools/ neben dem Programm (Quelle: github.com/bitwarden/clients/releases, Release cli-v…) oder installiere es im System.".into()
 }
 
 /// Sperrt ein von uns entsperrtes bw serve wieder (best effort), damit kein offener Tresor zurückbleibt.

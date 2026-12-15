@@ -5,8 +5,53 @@
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
+    path::{Path, PathBuf},
+    process::Command,
     time::Duration,
 };
+
+/// Das Bitwarden-CLI: zuerst neben dem Programm (tools/bw, tragbar auf dem Stick), sonst das im System-PATH.
+pub struct Cli {
+    pub path: PathBuf,
+    pub bundled: bool,
+}
+
+pub fn find_cli(exe_dir: Option<&Path>) -> Cli {
+    let name = format!("bw{}", std::env::consts::EXE_SUFFIX);
+    if let Some(d) = exe_dir {
+        for p in [d.join("tools").join(&name), d.join(&name)] {
+            if p.is_file() {
+                return Cli {
+                    path: p,
+                    bundled: true,
+                };
+            }
+        }
+    }
+    Cli {
+        path: PathBuf::from(name),
+        bundled: false,
+    }
+}
+
+/// Startet `bw`. Das mitgelieferte CLI legt seine Daten auf dem Stick ab (BITWARDENCLI_APPDATA_DIR), nicht auf dem fremden Rechner.
+pub fn command(cli: &Cli, data_dir: &Path) -> Command {
+    let mut c = Command::new(&cli.path);
+    if cli.bundled {
+        let _ = std::fs::create_dir_all(data_dir);
+        c.env("BITWARDENCLI_APPDATA_DIR", data_dir);
+    }
+    c
+}
+
+/// Nur http(s)-Adressen ohne Leerzeichen/Steuerzeichen (landet als Argument bei `bw config server`).
+pub fn valid_server(s: &str) -> bool {
+    (s.starts_with("https://")
+        || s.starts_with("http://localhost")
+        || s.starts_with("http://127.0.0.1"))
+        && s.len() < 200
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
 
 const MAX_RESPONSE: usize = 64 << 20;
 
@@ -100,6 +145,27 @@ mod tests {
         assert_eq!(dechunk(b"0\r\n\r\n").unwrap(), b"");
         assert!(dechunk(b"zz\r\nabc").is_none(), "kaputte Größe");
         assert!(dechunk(b"9\r\nkurz\r\n").is_none(), "zu kurz");
+    }
+
+    #[test]
+    fn finds_cli_next_to_program_and_validates_server() {
+        let d = std::env::temp_dir().join(format!("uv-cli-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("tools")).unwrap();
+        assert!(!find_cli(Some(&d)).bundled, "nichts da → System-PATH");
+        let name = format!("bw{}", std::env::consts::EXE_SUFFIX);
+        std::fs::write(d.join("tools").join(&name), b"x").unwrap();
+        let c = find_cli(Some(&d));
+        assert!(c.bundled && c.path.ends_with(format!("tools/{name}")));
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(
+            valid_server("https://vault.bitwarden.eu") && valid_server("http://localhost:8080")
+        );
+        assert!(
+            !valid_server("ftp://x")
+                && !valid_server("https://a b")
+                && !valid_server("https://x\n--evil")
+                && !valid_server("http://evil.example")
+        );
     }
 
     #[test]

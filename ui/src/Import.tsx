@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import Icon from './Icon'
 import { dupKey, parseImport, type Imp } from './importers'
 import { toAuthenticator, toBitwarden, toOtpLines } from './exporters'
@@ -175,18 +175,26 @@ function Export({ items, say }: { items: Item[]; say: (m: string) => void }) {
 }
 
 interface BwState { status?: string; email?: string; server?: string }
+interface BwCli { found: boolean; bundled: boolean; version: string | null; path: string }
 
 /** Lokale Verbindung zum Bitwarden-CLI (`bw serve`): Einträge lesen und in die Importvorschau laden. Experimentell. */
 function BwConnect({ add, say }: { add: (l: Loaded) => void; say: (m: string) => void }) {
   const [port, setPort] = useState('8087')
+  const [cli, setCli] = useState<BwCli | null>(null)
   const [st, setSt] = useState<BwState | null>(null)
   const [pw, setPw] = useState('')
+  const [cid, setCid] = useState(''); const [csec, setCsec] = useState(''); const [srv, setSrv] = useState('')
   const [msg, setMsg] = useState('')
   const [busy, setBusy] = useState(false)
-  const call = async (op: string, extra: object = {}) => (await api('POST', `/api/bw/${op}`, JSON.stringify({ port: Number(port), ...extra }))).json()
+  const call = async (op: string, extra: object = {}) => (await api('POST', `/api/bw/${op}`, JSON.stringify({ port: Number(port) || 8087, ...extra }))).json()
   const guard = async (f: () => Promise<void>) => { setBusy(true); setMsg(''); try { await f() } catch (e) { setMsg((e as Error).message) } setBusy(false) }
+  useEffect(() => { call('cli').then(setCli).catch(() => setCli(null)) }, []) // eslint-disable-line react-hooks/exhaustive-deps
   const check = () => guard(async () => { try { setSt(await call('status')) } catch (e) { setSt(null); throw e } })
   const start = () => guard(async () => { await call('start'); setSt(await call('status')) })
+  const login = () => guard(async () => {
+    const r = await call('login', { client_id: cid, client_secret: csec, server: srv }); setCsec('')
+    setMsg(r.ok ? '' : r.message || 'Anmeldung fehlgeschlagen'); if (r.ok) say('Bei Bitwarden angemeldet')
+  })
   const unlock = () => guard(async () => {
     const r = await call('unlock', { password: pw }); setPw('')
     if (!r.ok) setMsg(r.message || 'Entsperren fehlgeschlagen'); setSt(await call('status'))
@@ -194,20 +202,37 @@ function BwConnect({ add, say }: { add: (l: Loaded) => void; say: (m: string) =>
   const pull = () => guard(async () => {
     const d = await call('items')
     const p = parseImport(JSON.stringify({ encrypted: false, folders: d.folders, items: d.items }))
-    add({ file: `Bitwarden (bw serve${st?.email ? ', ' + st.email : ''})`, ...p }); say(`${p.items.length} Einträge aus Bitwarden geladen`)
+    add({ file: `Bitwarden (bw serve${st?.email ? ', ' + st.email : ''})`, ...p }); say(`${p.items.length} Einträge aus Bitwarden geladen. bw serve wurde wieder gesperrt.`)
+    setSt(await call('status'))
   })
   return (
     <section className="card">
       <h3><Icon n="globe" s={16} /> Bitwarden verbinden <span className="badge">lokal · experimentell</span></h3>
-      <p className="mut small">Liest deinen Bitwarden-Tresor über das <b>Bitwarden-CLI</b> (<code>bw serve</code>, nur auf diesem Rechner, Standard-Port 8087). Es wird nichts in Bitwarden verändert. Einmalig nötig: Bitwarden-CLI installieren (bitwarden.com/help/cli) und <code>bw login</code> ausführen. Danach kann der Knopf unten <code>bw serve</code> starten. Dein Bitwarden-Master-Passwort geht nur an dein lokales <code>bw</code> und wird nicht gespeichert.</p>
+      <p className="mut small">Liest deinen Bitwarden-Tresor über das <b>Bitwarden-CLI</b> (<code>bw serve</code>, nur auf diesem Rechner). Es wird nichts in Bitwarden verändert. Dein Master-Passwort geht nur an dein lokales <code>bw</code> und wird nicht gespeichert. Nach dem Laden wird <code>bw serve</code> wieder gesperrt.</p>
+      {cli && !cli.found && (
+        <div className="notice"><Icon n="warn" s={16} /><span><b>Das Bitwarden-CLI fehlt.</b> Lege die offizielle Datei <code>bw</code> (Windows: <code>bw.exe</code>) in den Ordner <code>usbvault/tools/</code> neben dem Programm auf dem Stick. Quelle: <code>github.com/bitwarden/clients/releases</code> (Release <code>cli-v…</code>, Datei <code>bw-oss-linux-….zip</code> bzw. <code>bw-oss-windows-….zip</code>) oder installiere es im System. Dann diese Seite neu laden.</span></div>
+      )}
+      {cli?.found && <p className="small ok-t"><Icon n="check" s={14} /> Bitwarden-CLI {cli.version} {cli.bundled ? '(auf dem Stick, Daten bleiben dort)' : '(im System)'}</p>}
+      {cli?.found && (
+        <details>
+          <summary className="small">Anmelden mit API-Schlüssel (ohne Terminal)</summary>
+          <div className="stack" style={{ marginTop: 10 }}>
+            <p className="mut small">Den persönlichen API-Schlüssel (<code>client_id</code> und <code>client_secret</code>) findest du in den Bitwarden-Kontoeinstellungen. Er wird nur für die Anmeldung an dein lokales <code>bw</code> übergeben. Bei einem EU-Konto: Server <code>https://vault.bitwarden.eu</code>.</p>
+            <input placeholder="client_id (user.…)" value={cid} onChange={e => setCid(e.target.value)} autoComplete="off" spellCheck={false} />
+            <input type="password" placeholder="client_secret" value={csec} onChange={e => setCsec(e.target.value)} autoComplete="off" />
+            <input placeholder="Server (optional, z. B. https://vault.bitwarden.eu)" value={srv} onChange={e => setSrv(e.target.value)} autoComplete="off" spellCheck={false} />
+            <div><button className="btn" disabled={busy || !cid || !csec} onClick={login}>Anmelden</button></div>
+          </div>
+        </details>
+      )}
       <div className="row">
         <label style={{ margin: 0, width: 110 }}>Port<input value={port} onChange={e => setPort(e.target.value.replace(/\D/g, ''))} inputMode="numeric" /></label>
         <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
           <button className="btn" disabled={busy} onClick={check}>Verbindung prüfen</button>
-          <button className="btn" disabled={busy} onClick={start}>bw serve starten</button>
+          <button className="btn" disabled={busy || cli?.found === false} onClick={start}>bw serve starten</button>
         </div>
       </div>
-      {st && <p className="small">Status: <b>{{ unlocked: 'entsperrt', locked: 'gesperrt', unauthenticated: 'nicht angemeldet (bw login)' }[st.status ?? ''] ?? st.status ?? 'unbekannt'}</b>{st.email ? ` · ${st.email}` : ''}{st.server ? ` · ${st.server}` : ''}</p>}
+      {st && <p className="small">Status: <b>{{ unlocked: 'entsperrt', locked: 'gesperrt', unauthenticated: 'nicht angemeldet' }[st.status ?? ''] ?? st.status ?? 'unbekannt'}</b>{st.email ? ` · ${st.email}` : ''}{st.server ? ` · ${st.server}` : ''}</p>}
       {st?.status === 'locked' && (
         <div className="inline"><input type="password" placeholder="Bitwarden-Master-Passwort" value={pw} onChange={e => setPw(e.target.value)} autoComplete="off" />
           <button className="btn" disabled={busy || !pw} onClick={unlock}>Entsperren</button></div>
