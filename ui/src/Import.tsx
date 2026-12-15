@@ -175,7 +175,7 @@ function Export({ items, say }: { items: Item[]; say: (m: string) => void }) {
 }
 
 interface BwState { status?: string; email?: string; server?: string }
-interface BwCli { found: boolean; bundled: boolean; version: string | null; path: string }
+interface BwCli { found: boolean; bundled: boolean; version: string | null; path: string; login?: string | null; email?: string | null }
 
 /** Lokale Verbindung zum Bitwarden-CLI (`bw serve`): Einträge lesen und in die Importvorschau laden. Experimentell. */
 function BwConnect({ add, say }: { add: (l: Loaded) => void; say: (m: string) => void }) {
@@ -193,7 +193,7 @@ function BwConnect({ add, say }: { add: (l: Loaded) => void; say: (m: string) =>
   const start = () => guard(async () => { await call('start'); setSt(await call('status')) })
   const login = () => guard(async () => {
     const r = await call('login', { client_id: cid, client_secret: csec, server: srv }); setCsec('')
-    setMsg(r.ok ? '' : r.message || 'Anmeldung fehlgeschlagen'); if (r.ok) say('Bei Bitwarden angemeldet')
+    setMsg(r.ok ? '' : r.message || 'Anmeldung fehlgeschlagen'); if (r.ok) { say('Bei Bitwarden angemeldet'); setCli(await call('cli')) }
   })
   const unlock = () => guard(async () => {
     const r = await call('unlock', { password: pw }); setPw('')
@@ -213,8 +213,9 @@ function BwConnect({ add, say }: { add: (l: Loaded) => void; say: (m: string) =>
         <div className="notice"><Icon n="warn" s={16} /><span><b>Das Bitwarden-CLI fehlt.</b> Lege die offizielle Datei <code>bw</code> (Windows: <code>bw.exe</code>) in den Ordner <code>usbvault/tools/</code> neben dem Programm auf dem Stick. Quelle: <code>github.com/bitwarden/clients/releases</code> (Release <code>cli-v…</code>, Datei <code>bw-oss-linux-….zip</code> bzw. <code>bw-oss-windows-….zip</code>) oder installiere es im System. Dann diese Seite neu laden.</span></div>
       )}
       {cli?.found && <p className="small ok-t"><Icon n="check" s={14} /> Bitwarden-CLI {cli.version} {cli.bundled ? '(vom Stick)' : '(im System)'}</p>}
+      {cli?.found && <p className="small">{cli.login === 'unauthenticated' ? <><b className="warn-t" style={{ display: 'inline' }}>Noch nicht bei Bitwarden angemeldet.</b> Schritt 1: unten mit dem API-Schlüssel anmelden. Schritt 2: <code>bw serve</code> starten, entsperren, laden.</> : cli.login ? <>Angemeldet{cli.email ? <> als <b>{cli.email}</b></> : null}. Weiter mit <code>bw serve</code> starten, entsperren, laden.</> : null}</p>}
       {cli?.found && (
-        <details>
+        <details open={cli.login === 'unauthenticated' || undefined}>
           <summary className="small">Anmelden mit API-Schlüssel (ohne Terminal)</summary>
           <div className="stack" style={{ marginTop: 10 }}>
             <p className="mut small">Den persönlichen API-Schlüssel (<code>client_id</code> und <code>client_secret</code>) findest du in den Bitwarden-Kontoeinstellungen. Er wird nur für die Anmeldung an dein lokales <code>bw</code> übergeben. Der Anmeldezustand liegt in einem geschützten Temp-Ordner dieses Rechners (nicht auf dem Stick). Er wird beim Beenden gelöscht; nach einem Absturz räumt der nächste Start ihn weg. Du meldest dich bei jedem Start neu an. Bei einem EU-Konto: Server <code>https://vault.bitwarden.eu</code>.</p>
@@ -229,7 +230,7 @@ function BwConnect({ add, say }: { add: (l: Loaded) => void; say: (m: string) =>
         <label style={{ margin: 0, width: 110 }}>Port<input value={port} onChange={e => setPort(e.target.value.replace(/\D/g, ''))} inputMode="numeric" /></label>
         <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
           <button className="btn" disabled={busy} onClick={check}>Verbindung prüfen</button>
-          <button className="btn" disabled={busy || cli?.found === false} onClick={start}>bw serve starten</button>
+          <button className="btn" disabled={busy || cli?.found === false || cli?.login === 'unauthenticated'} onClick={start} title={cli?.login === 'unauthenticated' ? 'Erst mit dem API-Schlüssel anmelden' : undefined}>bw serve starten</button>
         </div>
       </div>
       {st && <p className="small">Status: <b>{{ unlocked: 'entsperrt', locked: 'gesperrt', unauthenticated: 'nicht angemeldet' }[st.status ?? ''] ?? st.status ?? 'unbekannt'}</b>{st.email ? ` · ${st.email}` : ''}{st.server ? ` · ${st.server}` : ''}</p>}

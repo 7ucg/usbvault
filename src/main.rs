@@ -648,9 +648,15 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                         .ok()
                         .filter(|o| o.status.success())
                         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-                    json(
-                        &serde_json::json!({ "found": version.is_some(), "bundled": c.bundled, "version": version, "path": c.path.display().to_string() }),
-                    )
+                    // Anmeldestatus (liest nur die lokale Datei, kein Netzwerk): unauthenticated | locked | unlocked
+                    let local = version
+                        .as_ref()
+                        .and_then(|_| bw::command(&c, &data).arg("status").output().ok())
+                        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok());
+                    json(&serde_json::json!({
+                        "found": version.is_some(), "bundled": c.bundled, "version": version, "path": c.path.display().to_string(),
+                        "login": local.as_ref().and_then(|v| v["status"].as_str()), "email": local.as_ref().and_then(|v| v["userEmail"].as_str()),
+                    }))
                 }
                 "login" => {
                     // Anmeldung ohne Terminal per persönlichem API-Schlüssel; die Zugangsdaten gehen nur als Umgebungsvariablen an bw
