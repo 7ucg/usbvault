@@ -23,6 +23,11 @@ export function toBitwarden(items: Item[], content: Record<string, string>) {
         credentialId: x.credential_id ?? '', keyType: x.key_type ?? 'public-key', keyAlgorithm: x.key_algorithm ?? 'ECDSA', keyCurve: x.key_curve ?? 'P-256',
         keyValue: x.private_key ?? '', rpId: x.rp_id ?? '', rpName: x.rp_name ?? i.name, userHandle: x.user_handle ?? '', userName: i.user || null,
         userDisplayName: x.user_display_name ?? null, counter: x.counter ?? '0', discoverable: x.discoverable ?? 'true', creationDate: x.created ?? null }] }) })
+    } else if (i.kind === 'card') {
+      const x = i.extra ?? {}
+      out.push({ ...base, type: 3, notes: i.note || null, card: { cardholderName: x.holder ?? null, brand: x.brand ?? null, number: x.number ?? null, expMonth: x.exp_month ?? null, expYear: x.exp_year ?? null, code: x.code ?? null } })
+    } else if (i.kind === 'wifi') {
+      out.push({ ...base, type: 1, notes: i.note || null, login: login({ username: i.user || null, password: i.secret || null, uris: [] }) })
     } else if (i.kind === 'text' || i.kind === 'vpn') out.push({ ...base, type: 2, notes: content[i.id] ?? '', secureNote: { type: 0 } })
     else skipped++ // Dateien kennt das Bitwarden-JSON nicht; Bitwarden-Zugänge (API-Schlüssel) werden nie exportiert
   }

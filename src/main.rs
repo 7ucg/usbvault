@@ -34,8 +34,8 @@ const KDF: (u32, u32, u32) = if cfg!(test) {
 } else {
     (131_072, 3, 2)
 };
-/// Eintragstypen: Login, Notiz, Datei, Passkey, VPN-Konfiguration, Authenticator (nur 2FA), Anwendung/Lizenz, Bitwarden-Zugang (nur API-Schlüssel/E-Mail/SSO-Kennung, nie das Master-Passwort)
-const KINDS: [&str; 8] = [
+/// Eintragstypen: Login, Notiz, Datei, Passkey, VPN-Konfiguration, Authenticator (nur 2FA), Anwendung/Lizenz, Bitwarden-Zugang (nur API-Schlüssel/E-Mail/SSO-Kennung, nie das Master-Passwort), Karte, WLAN
+const KINDS: [&str; 10] = [
     "password",
     "text",
     "file",
@@ -44,6 +44,8 @@ const KINDS: [&str; 8] = [
     "totp",
     "app",
     "bitwarden",
+    "card",
+    "wifi",
 ];
 /// Typen, deren Inhalt als verschlüsselter Blob liegt (Datei-Upload läuft separat)
 fn blob_kind(k: &str) -> bool {
@@ -82,7 +84,25 @@ struct Item {
     stored: u64, // Größe auf dem Stick (komprimiert + verschlüsselt)
     #[serde(default)]
     ts: u64,
+    /// Zeitpunkt der letzten Änderung (Unix-Sekunden); 0 = unbekannt (Altbestand)
+    #[serde(default)]
+    mtime: u64,
+    /// Zeitpunkt des Verschiebens in den Papierkorb; 0 = aktiv. Wird nur vom Server gesetzt.
+    #[serde(default)]
+    deleted: u64,
+    /// Frühere Werte des Geheimnisses (neueste zuletzt, höchstens HISTORY_MAX). Wird nur vom Server gepflegt.
+    #[serde(default)]
+    history: Vec<Hist>,
 }
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct Hist {
+    ts: u64,
+    secret: String,
+}
+
+const HISTORY_MAX: usize = 10;
+const TRASH_DAYS: u64 = 30;
 
 /// Unverschlüsselter Header (enthält nur Verpackungen des Vault-Keys, keine Geheimnisse im Klartext).
 #[derive(Serialize, Deserialize)]
@@ -269,6 +289,9 @@ impl St {
         };
         self.items = items;
         self.key = Some(vk);
+        if self.purge_old(now()) > 0 {
+            self.save_index(); // abgelaufene Papierkorb-Einträge endgültig entfernen
+        }
         true
     }
 
@@ -322,6 +345,197 @@ impl St {
         self.rewrap(&vk, new_pw, h.rec_wrap);
         true
     }
+}
+
+impl St {
+    fn remove_blob(&self, id: &str) {
+        let _ = fs::remove_file(self.dir.join(format!("{id}.bin")));
+    }
+
+    /// Übernimmt die Felder aus `n`; ein geändertes Geheimnis wandert in den Verlauf.
+    fn apply_update(&mut self, id: &str, n: Item, now: u64) -> Option<Item> {
+        let it = self.items.iter_mut().find(|i| i.id == id)?;
+        if n.secret != it.secret && !it.secret.is_empty() {
+            it.history.push(Hist {
+                ts: now,
+                secret: it.secret.clone(),
+            });
+            let extra = it.history.len().saturating_sub(HISTORY_MAX);
+            it.history.drain(..extra);
+        }
+        (
+            it.name, it.user, it.secret, it.url, it.note, it.tags, it.totp, it.fav, it.extra,
+        ) = (
+            n.name, n.user, n.secret, n.url, n.note, n.tags, n.totp, n.fav, n.extra,
+        );
+        it.mtime = now;
+        Some(it.clone())
+    }
+
+    /// Aktiver Eintrag → Papierkorb; Eintrag im Papierkorb → endgültig gelöscht. false = nicht gefunden.
+    fn delete(&mut self, id: &str, now: u64) -> bool {
+        let Some(pos) = self.items.iter().position(|i| i.id == id) else {
+            return false;
+        };
+        if self.items[pos].deleted == 0 {
+            self.items[pos].deleted = now;
+        } else {
+            let it = self.items.remove(pos);
+            self.remove_blob(&it.id);
+        }
+        true
+    }
+
+    fn restore(&mut self, id: &str, now: u64) -> bool {
+        match self.items.iter_mut().find(|i| i.id == id && i.deleted > 0) {
+            Some(it) => {
+                it.deleted = 0;
+                it.mtime = now;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Entfernt alle Einträge im Papierkorb endgültig; liefert die Anzahl.
+    fn empty_trash(&mut self) -> usize {
+        let gone: Vec<String> = self
+            .items
+            .iter()
+            .filter(|i| i.deleted > 0)
+            .map(|i| i.id.clone())
+            .collect();
+        self.items.retain(|i| i.deleted == 0);
+        gone.iter().for_each(|id| self.remove_blob(id));
+        gone.len()
+    }
+
+    /// Löscht Einträge, die länger als TRASH_DAYS im Papierkorb liegen.
+    fn purge_old(&mut self, now: u64) -> usize {
+        let old: Vec<String> = self
+            .items
+            .iter()
+            .filter(|i| i.deleted > 0 && now.saturating_sub(i.deleted) > TRASH_DAYS * 86400)
+            .map(|i| i.id.clone())
+            .collect();
+        self.items.retain(|i| !old.contains(&i.id));
+        old.iter().for_each(|id| self.remove_blob(id));
+        old.len()
+    }
+
+    /// Neuer Recovery-Key (der alte wird ungültig). Verlangt das richtige Master-Passwort; gibt den Key einmalig als Hex zurück.
+    fn rotate_recovery(&mut self, pw: &str) -> Option<String> {
+        let vk = self.key?;
+        if self.vault_key(pw)? != vk {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            return None;
+        }
+        let mut h = self.header()?;
+        let rk = rand_bytes::<32>();
+        h.rec_wrap = hex::encode(seal(&rk, "vk-rec", &vk));
+        self.write_header(&h);
+        Some(hex::encode(rk))
+    }
+
+    fn backups_dir(&self) -> PathBuf {
+        self.dir
+            .parent()
+            .map(|p| p.join("backups"))
+            .unwrap_or_else(|| self.dir.join("backups"))
+    }
+
+    /// Kopiert die (bereits verschlüsselten) Tresor-Dateien nach backups/backup-<unix>. Liefert (Name, Dateien, Bytes).
+    fn create_backup(&self, now: u64) -> Result<(String, usize, u64), String> {
+        let name = format!("backup-{now}");
+        let to = self.backups_dir().join(&name);
+        fs::create_dir_all(&to).map_err(|e| e.to_string())?;
+        let (mut n, mut bytes) = (0, 0);
+        for e in fs::read_dir(&self.dir)
+            .map_err(|e| e.to_string())?
+            .flatten()
+        {
+            let f = e.file_name().to_string_lossy().into_owned();
+            if e.file_type().is_ok_and(|t| t.is_file())
+                && (f == "index.enc"
+                    || f == "vault.json"
+                    || f == "bw-state.enc"
+                    || f.ends_with(".bin"))
+            {
+                bytes += fs::copy(e.path(), to.join(&f)).map_err(|e| e.to_string())?;
+                n += 1;
+            }
+        }
+        Ok((name, n, bytes))
+    }
+
+    fn list_backups(&self) -> Vec<serde_json::Value> {
+        let mut out: Vec<(u64, serde_json::Value)> = vec![];
+        for e in fs::read_dir(self.backups_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(ts) = valid_backup_name(&name) else {
+                continue;
+            };
+            let (mut n, mut bytes) = (0, 0u64);
+            for f in fs::read_dir(e.path()).into_iter().flatten().flatten() {
+                n += 1;
+                bytes += f.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+            out.push((
+                ts,
+                serde_json::json!({ "name": name, "ts": ts, "files": n, "bytes": bytes }),
+            ));
+        }
+        out.sort_by(|a, b| b.0.cmp(&a.0));
+        out.into_iter().map(|x| x.1).collect()
+    }
+
+    fn delete_backup(&self, name: &str) -> bool {
+        valid_backup_name(name).is_some()
+            && fs::remove_dir_all(self.backups_dir().join(name)).is_ok()
+    }
+
+    /// Spielt eine Sicherung zurück (Index + Dateien). Vorher wird der aktuelle Stand gesichert. Header/Passwort bleiben unverändert.
+    fn restore_backup(&mut self, name: &str, now: u64) -> Result<(), String> {
+        valid_backup_name(name).ok_or("ungültiger Name")?;
+        let vk = self.key.ok_or("gesperrt")?;
+        let from = self.backups_dir().join(name);
+        let idx = fs::read(from.join("index.enc"))
+            .map_err(|_| "Sicherung enthält keinen Index".to_string())?;
+        if open(&vk, "index", &idx).is_none() {
+            return Err("Die Sicherung gehört zu einem anderen Tresor-Schlüssel".into());
+        }
+        self.create_backup(now)?; // Sicherheitsnetz: aktueller Stand bleibt als eigene Sicherung erhalten
+        for e in fs::read_dir(&self.dir)
+            .map_err(|e| e.to_string())?
+            .flatten()
+        {
+            if e.file_name().to_string_lossy().ends_with(".bin") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+        for e in fs::read_dir(&from).map_err(|e| e.to_string())?.flatten() {
+            let f = e.file_name().to_string_lossy().into_owned();
+            if f == "index.enc" || f == "bw-state.enc" || f.ends_with(".bin") {
+                fs::copy(e.path(), self.dir.join(&f)).map_err(|e| e.to_string())?;
+            }
+        }
+        if self.load(vk) {
+            Ok(())
+        } else {
+            Err("Wiederherstellung fehlgeschlagen".into())
+        }
+    }
+}
+
+/// "backup-<unix>" → Zeitstempel; alles andere (auch Pfadtrenner) wird abgelehnt.
+fn valid_backup_name(n: &str) -> Option<u64> {
+    n.strip_prefix("backup-")
+        .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()))
+        .and_then(|t| t.parse().ok())
 }
 
 fn reply(code: u16, ctype: &str, body: Vec<u8>) -> Resp {
@@ -979,6 +1193,7 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                     continue; // Dateien nur über den normalen Upload
                 }
                 (it.id, it.size, it.stored, it.ts) = (rand_hex(8), 0, 0, ts);
+                (it.mtime, it.deleted, it.history) = (ts, 0, vec![]);
                 if let (Some(c), true) = (b.content, blob_kind(&it.kind)) {
                     let sealed = seal(&key, &it.id, &pack(&it.name, c.as_bytes()));
                     atomic_write(&st.dir.join(format!("{}.bin", it.id)), &sealed)
@@ -1013,27 +1228,60 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
             let Ok(n) = serde_json::from_slice::<Item>(&body(rq)) else {
                 return text(400, "json");
             };
-            let Some(it) = st.items.iter_mut().find(|i| i.id == *id) else {
+            let Some(out) = st.apply_update(id, n, now()) else {
                 return text(404, "nf");
             };
-            (
-                it.name, it.user, it.secret, it.url, it.note, it.tags, it.totp, it.fav, it.extra,
-            ) = (
-                n.name, n.user, n.secret, n.url, n.note, n.tags, n.totp, n.fav, n.extra,
-            );
-            let out = it.clone();
             st.save_index();
             json(&out)
         }
         (Method::Delete, ["api", "item", id]) => {
-            let Some(pos) = st.items.iter().position(|i| i.id == *id) else {
+            // aktiver Eintrag → Papierkorb; Eintrag im Papierkorb → endgültig
+            if !st.delete(id, now()) {
                 return text(404, "nf");
-            };
-            let it = st.items.remove(pos);
-            let _ = fs::remove_file(st.dir.join(format!("{}.bin", it.id)));
+            }
             st.save_index();
             text(200, "ok")
         }
+        (Method::Post, ["api", "item", id, "restore"]) => {
+            if !st.restore(id, now()) {
+                return text(404, "nf");
+            }
+            st.save_index();
+            text(200, "ok")
+        }
+        (Method::Post, ["api", "trash", "empty"]) => {
+            let n = st.empty_trash();
+            st.save_index();
+            json(&serde_json::json!({ "removed": n }))
+        }
+        (Method::Post, ["api", "recovery", "rotate"]) => {
+            let Ok(p) = serde_json::from_slice::<Pair>(&body(rq)) else {
+                return text(400, "json");
+            };
+            match st.rotate_recovery(&p.a) {
+                Some(rk) => json(&serde_json::json!({ "recovery": rk })),
+                None => text(403, "Master-Passwort falsch"),
+            }
+        }
+        (Method::Post, ["api", "backup"]) => match st.create_backup(now()) {
+            Ok((name, files, bytes)) => {
+                json(&serde_json::json!({ "name": name, "files": files, "bytes": bytes }))
+            }
+            Err(e) => text(500, &e),
+        },
+        (Method::Get, ["api", "backups"]) => json(&st.list_backups()),
+        (Method::Delete, ["api", "backups", name]) => {
+            if st.delete_backup(name) {
+                text(200, "ok")
+            } else {
+                text(404, "nf")
+            }
+        }
+        (Method::Post, ["api", "backups", name, "restore"]) => match st.restore_backup(name, now())
+        {
+            Ok(()) => text(200, "ok"),
+            Err(e) => text(409, &e),
+        },
         (Method::Get, ["api", "blob", id]) => {
             // id kommt nur aus dem Index → kein Path-Traversal möglich
             let Some(it) = st.items.iter().find(|i| i.id == *id) else {
@@ -1056,6 +1304,7 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
             let sealed = seal(&key, &it.id, &pack(&it.name, &data));
             atomic_write(&st.dir.join(format!("{}.bin", it.id)), &sealed).expect("blob schreiben");
             (it.size, it.stored) = (data.len() as u64, sealed.len() as u64);
+            it.mtime = now();
             st.save_index();
             text(200, "ok")
         }
@@ -1360,6 +1609,162 @@ mod tests {
     }
     fn tmp() -> PathBuf {
         std::env::temp_dir().join(format!("uv-test-{}", rand_hex(4)))
+    }
+
+    fn item(id: &str, secret: &str) -> Item {
+        Item {
+            id: id.into(),
+            kind: "password".into(),
+            name: id.into(),
+            secret: secret.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn history_tracks_secret_changes_and_is_capped() {
+        let mut a = mk(&tmp());
+        a.items.push(item("a", "p0"));
+        for i in 1..=14u64 {
+            let mut n = a.items[0].clone();
+            n.secret = format!("p{i}");
+            a.apply_update("a", n, 100 + i).unwrap();
+        }
+        let it = &a.items[0];
+        assert_eq!(it.secret, "p14");
+        assert_eq!(it.history.len(), HISTORY_MAX, "Verlauf ist begrenzt");
+        assert_eq!(
+            it.history.last().unwrap().secret,
+            "p13",
+            "neuester Eintrag zuletzt"
+        );
+        assert_eq!(it.history[0].secret, "p4", "älteste fallen weg");
+        // gleiches Geheimnis, anderer Name: kein neuer Verlaufseintrag; leeres altes Geheimnis wird nicht gemerkt
+        let mut n = it.clone();
+        n.name = "neu".into();
+        a.apply_update("a", n, 200).unwrap();
+        assert_eq!(a.items[0].history.len(), HISTORY_MAX);
+        assert_eq!(a.items[0].mtime, 200);
+        a.items.push(item("leer", ""));
+        let mut n = a.items[1].clone();
+        n.secret = "x".into();
+        a.apply_update("leer", n, 1).unwrap();
+        assert!(a.items[1].history.is_empty());
+        assert!(a.apply_update("gibts-nicht", item("x", ""), 1).is_none());
+    }
+
+    #[test]
+    fn trash_restore_purge_and_blobs() {
+        let dir = tmp();
+        let mut a = mk(&dir);
+        a.create("master-pw-1").unwrap();
+        a.items.push(item("a", "p"));
+        a.items.push(item("b", "p"));
+        for id in ["a", "b"] {
+            fs::write(dir.join(format!("{id}.bin")), b"x").unwrap();
+        }
+        assert!(a.delete("a", 1000), "erst Papierkorb");
+        assert_eq!(a.items[0].deleted, 1000);
+        assert!(
+            dir.join("a.bin").exists(),
+            "Blob bleibt bis zum endgültigen Löschen"
+        );
+        assert!(
+            a.restore("a", 1100) && a.items[0].deleted == 0 && !a.restore("a", 1200),
+            "wiederherstellen nur aus dem Papierkorb"
+        );
+        a.delete("a", 1300);
+        assert!(
+            a.delete("a", 1400) && a.items.len() == 1 && !dir.join("a.bin").exists(),
+            "zweites Löschen = endgültig"
+        );
+        a.delete("b", 5000);
+        assert_eq!(
+            a.purge_old(5000 + TRASH_DAYS * 86400),
+            0,
+            "genau 30 Tage: noch behalten"
+        );
+        assert_eq!(a.purge_old(5000 + TRASH_DAYS * 86400 + 1), 1);
+        assert!(a.items.is_empty() && !dir.join("b.bin").exists());
+        a.items.push(item("c", "p"));
+        a.delete("c", 1);
+        assert_eq!(a.empty_trash(), 1);
+        assert!(!a.delete("nix", 1));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recovery_key_rotation_invalidates_the_old_key() {
+        let dir = tmp();
+        let mut a = mk(&dir);
+        let old = a.create("master-pw-1").unwrap();
+        a.items.push(item("a", "geheim"));
+        a.save_index();
+        assert!(
+            a.rotate_recovery("falsches-pw").is_none(),
+            "Master-Passwort wird verlangt"
+        );
+        let new = a.rotate_recovery("master-pw-1").unwrap();
+        assert_ne!(old, new);
+        assert!(
+            mk(&dir).unlock("master-pw-1"),
+            "Passwort funktioniert weiter"
+        );
+        assert!(
+            !mk(&dir).recover(&old, "irgendwas-123"),
+            "alter Key ist ungültig"
+        );
+        let mut c = mk(&dir);
+        assert!(
+            c.recover(&new, "neues-pw-456") && c.items.len() == 1,
+            "neuer Key öffnet den Tresor mit allen Daten"
+        );
+        let _ = fs::remove_dir_all(dir.parent().unwrap().join(dir.file_name().unwrap()));
+    }
+
+    #[test]
+    fn backups_roundtrip_and_reject_path_tricks() {
+        let root = tmp();
+        let dir = root.join("vault");
+        let mut a = mk(&dir);
+        a.create("master-pw-1").unwrap();
+        a.items.push(item("a", "p"));
+        fs::write(dir.join("a.bin"), b"inhalt-a").unwrap();
+        a.save_index();
+        let (name, files, bytes) = a.create_backup(1000).unwrap();
+        assert!(files >= 3 && bytes > 0 && valid_backup_name(&name) == Some(1000));
+        // danach: Eintrag und Blob weg
+        a.items.clear();
+        a.save_index();
+        fs::remove_file(dir.join("a.bin")).unwrap();
+        a.restore_backup(&name, 2000).unwrap();
+        assert_eq!(a.items.len(), 1);
+        assert_eq!(fs::read(dir.join("a.bin")).unwrap(), b"inhalt-a");
+        assert_eq!(
+            a.list_backups().len(),
+            2,
+            "vor dem Zurückspielen wurde der alte Stand gesichert"
+        );
+        assert!(
+            mk(&dir).unlock("master-pw-1"),
+            "Passwort/Header bleiben unverändert"
+        );
+        for bad in [
+            "../vault",
+            "backup-",
+            "backup-1/../..",
+            "backup-x",
+            "andere",
+        ] {
+            assert!(
+                valid_backup_name(bad).is_none()
+                    && !a.delete_backup(bad)
+                    && a.restore_backup(bad, 1).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(a.delete_backup(&name) && a.list_backups().len() == 1);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

@@ -35,7 +35,8 @@ test('Bitwarden JSON: Login, Notiz, Karte, mehrere URLs, Ordner', () => {
   assert.equal(p.source, 'Bitwarden (JSON)'); assert.equal(p.items.length, 3); assert.equal(p.warnings.length, 1)
   assert.deepEqual([p.items[0].tags, p.items[0].fav, p.items[0].url], ['Privat', true, 'https://amazon.de'])
   assert.match(p.items[0].note, /URL: https:\/\/amazon\.com/); assert.match(p.items[0].note, /PIN: 1234/)
-  assert.equal(p.items[1].content, 'geheim'); assert.match(p.items[2].content!, /Nummer: 4111/)
+  assert.equal(p.items[1].content, 'geheim')
+  assert.equal(p.items[2].kind, 'card'); assert.deepEqual([p.items[2].extra!.holder, p.items[2].extra!.number, p.items[2].extra!.exp_month, p.items[2].extra!.exp_year, p.items[2].extra!.code], ['Baron', '4111', '12', '2030', '123'])
 })
 
 test('Bitwarden verschlüsselter Export wird erkannt und abgelehnt', () => {
@@ -210,4 +211,17 @@ test('Bitwarden-Zugänge (API-Schlüssel) werden nie exportiert', () => {
   assert.equal(data.items.length, 1); assert.equal(skipped, 1)
   const all = JSON.stringify(data) + JSON.stringify(toAuthenticator(items)) + toOtpLines(items)
   assert.ok(!all.includes('GEHEIMES-CLIENT-SECRET') && !all.includes('user.abc'), 'kein Hinweis auf den Zugang in irgendeinem Export')
+})
+
+test('Karte und WLAN: Export → Import bewahrt die Karte', () => {
+  const mk = (o: Partial<import('./lib').Item>) => ({ id: Math.random().toString(36).slice(2), kind: 'password', name: '', user: '', secret: '', url: '', note: '', tags: '', totp: '', fav: false, extra: {}, size: 0, stored: 0, ts: 0, ...o }) as import('./lib').Item
+  const items = [
+    mk({ kind: 'card', name: 'Visa', extra: { holder: 'Baron', brand: 'Visa', number: '4111111111111111', exp_month: '12', exp_year: '2030', code: '123' } }),
+    mk({ kind: 'wifi', name: 'Zuhause', user: 'FritzBox', secret: 'wlan-pw' }),
+  ]
+  const { data, skipped } = toBitwarden(items, {})
+  assert.equal(skipped, 0); assert.equal(data.items.length, 2)
+  const back = parseImport(JSON.stringify(data)).items
+  assert.equal(back[0].kind, 'card'); assert.deepEqual(back[0].extra, items[0].extra)
+  assert.deepEqual([back[1].kind, back[1].user, back[1].secret], ['password', 'FritzBox', 'wlan-pw'], 'WLAN kommt als Login zurück')
 })

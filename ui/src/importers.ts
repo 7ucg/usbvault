@@ -5,7 +5,7 @@
 import { b32encode, makeOtpauth, parseOtp } from './totp.ts'
 
 export interface Imp {
-  kind: 'password' | 'text' | 'passkey' | 'vpn' | 'totp'
+  kind: 'password' | 'text' | 'passkey' | 'vpn' | 'totp' | 'card'
   name: string; user: string; secret: string; url: string; note: string; tags: string; totp: string; fav: boolean
   content?: string // Inhalt bei Notizen und VPN-Konfigurationen (Text-Blob)
   extra?: Record<string, string> // typabhängige Zusatzfelder (Passkey, VPN)
@@ -127,9 +127,9 @@ function fromBitwarden(j: any): Parsed {
       else items.push(mk({ ...common, kind: 'text', content: [it.notes, ...extra].filter(Boolean).join('\n') }))
     } else if (it.type === 3) {
       const c = it.card ?? {}
-      const lines = [['Karteninhaber', c.cardholderName], ['Marke', c.brand], ['Nummer', c.number], ['Ablauf', c.expMonth && `${c.expMonth}/${c.expYear}`], ['Sicherheitscode', c.code]]
-        .filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`)
-      items.push(mk({ ...common, kind: 'text', content: [...lines, it.notes, ...extra].filter(Boolean).join('\n') }))
+      const x: Record<string, string> = {}
+      for (const [k, v] of Object.entries({ holder: c.cardholderName, brand: c.brand, number: c.number, exp_month: c.expMonth, exp_year: c.expYear, code: c.code })) if (v) x[k] = String(v)
+      items.push(mk({ ...common, kind: 'card', note: [it.notes, ...extra].filter(Boolean).join('\n'), extra: x }))
     } else if (it.type === 4) {
       const lines = Object.entries(it.identity ?? {}).filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`)
       items.push(mk({ ...common, kind: 'text', content: [...lines, it.notes, ...extra].filter(Boolean).join('\n') }))
