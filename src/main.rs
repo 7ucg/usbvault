@@ -738,6 +738,12 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                     if !bw::valid_method(&r.method) || !bw::valid_code(&r.code) {
                         return text(400, "Ungültige Zwei-Faktor-Angabe");
                     }
+                    if bw::code_needs_method(&r.method, &r.code) {
+                        return text(
+                            400,
+                            "Bitte die Zwei-Faktor-Art wählen (E-Mail-Code oder Authenticator-App). Ohne Art ignoriert bw den Code und verschickt eine neue E-Mail.",
+                        );
+                    }
                     let c = bw_cli(st);
                     if let Err(e) = bw_set_server(&c, &data, &r.server) {
                         return text(400, &e);

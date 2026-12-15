@@ -64,6 +64,11 @@ pub fn valid_email(s: &str) -> bool {
 pub fn valid_method(s: &str) -> bool {
     s.is_empty() || ["0", "1", "3"].contains(&s)
 }
+/// Ein Code ohne Zwei-Faktor-Art ist unzulässig: bw wertet ihn dann nicht aus, startet den Anmeldeweg neu und verschickt eine NEUE E-Mail
+/// (der zuvor eingetippte Code wird damit ungültig).
+pub fn code_needs_method(method: &str, code: &str) -> bool {
+    !code.is_empty() && method.is_empty()
+}
 pub fn valid_code(s: &str) -> bool {
     s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric())
 }

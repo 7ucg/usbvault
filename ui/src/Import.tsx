@@ -226,7 +226,7 @@ function BwConnect({ add, say, items, reload }: { add: (l: Loaded) => void; say:
   }
   const login = () => guard(async () => { const r = await call('login', { client_id: cid, client_secret: csec, server: srv }); setCsec(''); await afterLogin(r) })
   const loginPw = () => guard(async () => {
-    const r = await call('login_password', { email: mail, password: lpw, method: meth, code, server: srv })
+    const r = await call('login_password', { email: mail, password: lpw, method: meth, code: meth ? code : '', server: srv })
     if (r.ok || !wantsCode(r.message)) setLpw('') // bei Code-Abfrage bleibt es für den zweiten Versuch stehen
     await afterLogin(r)
   })
@@ -290,7 +290,8 @@ function BwConnect({ add, say, items, reload }: { add: (l: Loaded) => void; say:
                   </select></label>
                 {(meth || needCode) && <label style={{ margin: 0 }}>Code<input autoFocus={needCode} value={code} onChange={e => setCode(e.target.value.replace(/\s/g, ''))} inputMode="numeric" autoComplete="off" /></label>}
               </div>
-              {meth === '1' && <p className="mut small">E-Mail-Code: Klicke zuerst ohne Code auf „Anmelden“. Bitwarden schickt den Code per E-Mail. Trage ihn dann ein und klicke erneut.</p>}
+              {needCode && !meth && <div className="notice bad"><Icon n="warn" s={16} /><span><b>Wichtig: Wähle die Zwei-Faktor-Art</b> (E-Mail-Code oder Authenticator-App), bevor du den Code absendest. Ohne Art ignoriert <code>bw</code> deinen Code und verschickt bei jedem Versuch eine <b>neue E-Mail</b>, wodurch der alte Code ungültig wird. Verwende immer den <b>neuesten</b> Code.</span></div>}
+              {meth === '1' && <p className="mut small">E-Mail-Code: Klicke zuerst <b>ohne Code</b> auf „Anmelden“, Bitwarden schickt dann eine E-Mail. Trage <b>diesen</b> Code ein und klicke auf „Mit Code anmelden“. Jeder Versuch ohne Code verschickt eine neue Mail und macht den alten Code ungültig.</p>}
             </>}
             {how === 'sso' && <>
               <p className="mut small">Anmeldung über deine Firma (Single Sign-On). <code>bw</code> öffnet dafür den Browser. Gib die Organisationskennung an, falls bekannt. Danach brauchst du zum Entsperren trotzdem dein Master-Passwort. Nicht möglich bei Konten, die über vertrauenswürdige Geräte beigetreten sind.</p>
@@ -301,7 +302,7 @@ function BwConnect({ add, say, items, reload }: { add: (l: Loaded) => void; say:
             <input placeholder="Server (optional, z. B. https://vault.bitwarden.eu)" value={srv} onChange={e => setSrv(e.target.value)} autoComplete="off" spellCheck={false} />
             <div className="row">
               {how === 'apikey' && <button className="btn primary" disabled={busy || !cid || !csec} onClick={login}>Anmelden</button>}
-              {how === 'password' && <button className="btn primary" disabled={busy || !mail || !lpw} onClick={loginPw}>{needCode && code ? 'Mit Code anmelden' : 'Anmelden'}</button>}
+              {how === 'password' && <button className="btn primary" disabled={busy || !mail || !lpw || (!!code && !meth)} onClick={loginPw} title={code && !meth ? 'Erst die Zwei-Faktor-Art wählen' : undefined}>{needCode && code ? 'Mit Code anmelden' : 'Anmelden'}</button>}
               {how === 'sso' && (cli.sso === 'running'
                 ? <button className="btn" disabled={busy} onClick={cancelSso}>Abbrechen</button>
                 : <button className="btn primary" disabled={busy} onClick={loginSso}>Mit SSO anmelden</button>)}
