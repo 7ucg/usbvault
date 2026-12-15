@@ -111,6 +111,7 @@ struct St {
     bw_sso: Option<bool>,    // Ergebnis der letzten SSO-Anmeldung
     bw_pw: Option<bw::PwSession>, // laufende Anmeldung per E-Mail+Passwort (ein bw-Prozess, wartet ggf. auf einen Code)
     bw_pw_done: Option<(bool, String)>, // Ergebnis der letzten Passwort-Anmeldung
+    bw_remember: bool, // Anmeldezustand von bw verschlüsselt im Tresor merken (Datei bw-state.enc)
 }
 
 fn rand_bytes<const N: usize>() -> [u8; N] {
@@ -590,6 +591,8 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                 code: String,
                 #[serde(default)]
                 identifier: String,
+                #[serde(default)]
+                on: bool,
             }
             let Ok(r) = serde_json::from_slice::<R>(&body(rq)) else {
                 return text(400, "json");
@@ -681,6 +684,9 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                         if let Ok(Some(status)) = ch.try_wait() {
                             st.bw_sso = Some(status.success());
                             st.bw_login = None;
+                            if status.success() {
+                                bw_state_save(st);
+                            }
                         }
                     }
                     // Passwort-Anmeldung: Zustand abfragen (läuft / wartet auf Code / fertig)
@@ -699,6 +705,9 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                         Some(bw::PwState::Done(ok, msg)) => {
                             st.bw_pw = None;
                             st.bw_pw_done = Some((ok, msg));
+                            if ok {
+                                bw_state_save(st); // Anmeldung gleich sichern (falls "merken" aktiv)
+                            }
                             if ok { "done" } else { "failed" }
                         }
                     };
@@ -723,7 +732,7 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                         None
                     };
                     json(&serde_json::json!({
-                        "sso": sso, "sso_message": sso_message, "pw": pw, "pw_kind": pw_kind, "pw_message": pw_message,
+                        "sso": sso, "sso_message": sso_message, "pw": pw, "pw_kind": pw_kind, "pw_message": pw_message, "remembered": st.bw_remember,
                         "found": version.is_some(), "bundled": c.bundled, "version": version, "path": c.path.display().to_string(),
                         "login": local.as_ref().and_then(|v| v["status"].as_str()), "email": local.as_ref().and_then(|v| v["userEmail"].as_str()),
                     }))
@@ -747,6 +756,9 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                         ],
                     ) {
                         Some((ok, message)) => {
+                            if ok {
+                                bw_state_save(st);
+                            }
                             json(&serde_json::json!({ "ok": ok, "message": message }))
                         }
                         None => fail(bw_missing()),
@@ -851,6 +863,31 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                     st.bw_sso = None;
                     json(&serde_json::json!({ "cancelled": true }))
                 }
+                "remember" => {
+                    st.bw_remember = r.on;
+                    if r.on {
+                        bw_state_save(st);
+                    } else {
+                        let _ = fs::remove_file(bw_state_file(st));
+                    }
+                    json(&serde_json::json!({ "remembered": st.bw_remember }))
+                }
+                "forget" => {
+                    // Abmelden und vergessen: Sitzungen beenden, bw-Zustand und gemerkte Kopie löschen
+                    if let Some(mut p) = st.bw_pw.take() {
+                        p.kill();
+                    }
+                    st.bw_pw_done = None;
+                    st.bw_sso = None;
+                    st.bw_remember = false;
+                    let _ = fs::remove_file(bw_state_file(st));
+                    if let Some(d) = &st.bw_tmp {
+                        for e in fs::read_dir(d).into_iter().flatten().flatten() {
+                            let _ = fs::remove_file(e.path());
+                        }
+                    }
+                    json(&serde_json::json!({ "forgotten": true }))
+                }
                 "start" => {
                     if st.bw_child.is_some() {
                         return json(
@@ -887,6 +924,7 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
         }
         (Method::Post, ["api", "lock"]) => {
             bw_relock(st);
+            bw_state_save(st); // Anmeldezustand (Tokens) vor dem Sperren verschlüsselt ablegen
             st.key = None;
             st.items.clear();
             st.token.clear();
@@ -1056,6 +1094,45 @@ fn probe(port: u16) -> Option<String> {
 fn bw_cli(st: &St) -> bw::Cli {
     bw::find_cli(st.dir.parent())
 }
+fn bw_state_file(st: &St) -> PathBuf {
+    st.dir.join("bw-state.enc")
+}
+
+/// Sichert den bw-Anmeldezustand verschlüsselt im Tresor (nur wenn "merken" aktiv, der Tresor entsperrt und bw angemeldet ist).
+fn bw_state_save(st: &St) {
+    let (true, Some(key), Some(tmp)) = (st.bw_remember, st.key.as_ref(), st.bw_tmp.as_ref()) else {
+        return;
+    };
+    if !tmp.join("data.json").exists() {
+        return;
+    }
+    // Nur sichern, wenn bw wirklich angemeldet ist: ein ausgeloggter Zustand darf eine gute Kopie nicht überschreiben
+    let logged_in = bw::command(&bw_cli(st), tmp)
+        .arg("status")
+        .output()
+        .ok()
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        .and_then(|v| v["status"].as_str().map(|s| s != "unauthenticated"))
+        .unwrap_or(false);
+    if !logged_in {
+        return;
+    }
+    if let Ok(bytes) = bw::pack_dir(tmp) {
+        let sealed = seal(key, "bw-state", &pack("bw-state.json", &bytes));
+        let _ = atomic_write(&bw_state_file(st), &sealed);
+    }
+}
+
+fn bw_state_restore(st: &St, tmp: &std::path::Path) {
+    let Some(key) = st.key.as_ref() else { return };
+    let Ok(raw) = fs::read(bw_state_file(st)) else {
+        return;
+    };
+    if let Some(bytes) = open(key, "bw-state", &raw).and_then(|p| unpack(&p)) {
+        let _ = bw::unpack_dir(&bytes, tmp);
+    }
+}
+
 /// Datenordner des mitgelieferten bw (Anmeldezustand, Tresor-Zwischenspeicher): ein Wegwerf-Ordner pro Sitzung im Temp-Verzeichnis,
 /// damit auf dem Stick keine Zugangsdaten zurückbleiben. Wird atomar mit Rechten 0700 angelegt (sonst Abbruch, fail closed),
 /// beim Beenden gelöscht und bei hartem Abbruch vom nächsten Start aufgeräumt (bw_cleanup_stale).
@@ -1073,7 +1150,8 @@ fn bw_data(st: &mut St) -> Result<PathBuf, String> {
         b.create(&d).map_err(|e| {
             format!("Der geschützte Arbeitsordner für bw konnte nicht angelegt werden: {e}")
         })?;
-        st.bw_tmp = Some(d);
+        st.bw_tmp = Some(d.clone());
+        bw_state_restore(st, &d); // gemerkte Anmeldung (verschlüsselt im Tresor) wiederherstellen
     }
     st.bw_tmp
         .clone()
@@ -1187,6 +1265,7 @@ fn serve() {
         dir.display()
     ));
     open_browser(port);
+    let bw_remember = dir.join("bw-state.enc").exists();
     let drive = drive::check(&dir);
     log(&format!(
         "Laufwerk: {} ({})",
@@ -1212,6 +1291,7 @@ fn serve() {
         bw_sso: None,
         bw_pw: None,
         bw_pw_done: None,
+        bw_remember,
     };
     for mut rq in server.incoming_requests() {
         let r = handle(&mut st, &mut rq);
@@ -1232,6 +1312,7 @@ fn serve() {
         let _ = c.kill(); // selbst gestartetes bw serve nicht verwaist zurücklassen
         let _ = c.wait(); // erst warten, dann löschen (sonst hält bw den Ordner noch offen)
     }
+    bw_state_save(&st); // nur wenn der Tresor noch entsperrt ist (sonst wurde schon beim Sperren gesichert)
     if let Some(d) = st.bw_tmp.take() {
         if fs::remove_dir_all(&d).is_err() {
             std::thread::sleep(std::time::Duration::from_millis(300));
@@ -1264,6 +1345,7 @@ mod tests {
             bw_sso: None,
             bw_pw: None,
             bw_pw_done: None,
+            bw_remember: false,
         }
     }
     fn tmp() -> PathBuf {

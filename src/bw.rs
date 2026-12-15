@@ -229,6 +229,49 @@ impl PwSession {
     }
 }
 
+// ---------- Anmeldezustand von bw sichern/wiederherstellen (landet verschlüsselt im Tresor) ----------
+
+/// Packt alle Dateien (flach) des bw-Datenordners in ein JSON {name: hex}. Höchstens 20 MB.
+pub fn pack_dir(dir: &Path) -> Result<Vec<u8>, String> {
+    let mut map = std::collections::BTreeMap::new();
+    let mut total = 0usize;
+    for e in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !e.file_type().is_ok_and(|t| t.is_file()) || name == "sso.log" {
+            continue;
+        }
+        let data = std::fs::read(e.path()).map_err(|e| e.to_string())?;
+        total += data.len();
+        if total > 20 << 20 {
+            return Err("bw-Zustand zu groß".into());
+        }
+        map.insert(name, hex::encode(data));
+    }
+    serde_json::to_vec(&map).map_err(|e| e.to_string())
+}
+
+/// Stellt die Dateien wieder her. Namen mit Pfadtrennern oder "." / ".." werden abgelehnt (Path-Traversal).
+pub fn unpack_dir(bytes: &[u8], dir: &Path) -> Result<(), String> {
+    let map: std::collections::BTreeMap<String, String> =
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    for name in map.keys() {
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+            return Err(format!("unzulässiger Dateiname: {name}"));
+        }
+    }
+    for (name, h) in map {
+        let data = hex::decode(h).map_err(|e| e.to_string())?;
+        let p = dir.join(&name);
+        std::fs::write(&p, data).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    Ok(())
+}
+
 const MAX_RESPONSE: usize = 64 << 20;
 
 /// Nur unprivilegierte Ports (kein Zugriff auf Systemdienste).
@@ -443,6 +486,28 @@ mod tests {
             matches!(st, PwState::Done(false, ref t) if t.contains("Zwei-Faktor-Art")),
             "{st:?}"
         );
+    }
+
+    #[test]
+    fn state_dir_roundtrip_and_traversal_is_rejected() {
+        let t = std::env::temp_dir().join(format!("uv-state-{}", std::process::id()));
+        let (a, c) = (t.join("a"), t.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&c).unwrap();
+        std::fs::write(a.join("data.json"), b"{\"x\":1}").unwrap();
+        std::fs::write(a.join("sso.log"), b"nicht sichern").unwrap();
+        std::fs::create_dir_all(a.join("unterordner")).unwrap(); // Unterordner werden übersprungen
+        let packed = pack_dir(&a).unwrap();
+        assert!(!String::from_utf8_lossy(&packed).contains("sso.log"));
+        unpack_dir(&packed, &c).unwrap();
+        assert_eq!(std::fs::read(c.join("data.json")).unwrap(), b"{\"x\":1}");
+        assert!(!c.join("sso.log").exists());
+        for bad in ["../evil", "a/b", "..", ""] {
+            let j = serde_json::json!({ bad: "00" }).to_string();
+            assert!(unpack_dir(j.as_bytes(), &c).is_err(), "{bad}");
+        }
+        assert!(!t.join("evil").exists());
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     #[test]

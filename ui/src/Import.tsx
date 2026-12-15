@@ -175,7 +175,7 @@ function Export({ items, say }: { items: Item[]; say: (m: string) => void }) {
 }
 
 interface BwState { status?: string; email?: string; server?: string }
-interface BwCli { found: boolean; bundled: boolean; version: string | null; path: string; login?: string | null; email?: string | null; sso?: string; sso_message?: string | null; pw?: string; pw_kind?: string | null; pw_message?: string | null }
+interface BwCli { found: boolean; bundled: boolean; version: string | null; path: string; login?: string | null; email?: string | null; remembered?: boolean; sso?: string; sso_message?: string | null; pw?: string; pw_kind?: string | null; pw_message?: string | null }
 
 /** Lokale Verbindung zum Bitwarden-CLI (`bw serve`): Einträge lesen und in die Importvorschau laden. Experimentell. */
 function BwConnect({ add, say, items, reload }: { add: (l: Loaded) => void; say: (m: string) => void; items: Item[]; reload: () => Promise<void> }) {
@@ -205,7 +205,15 @@ function BwConnect({ add, say, items, reload }: { add: (l: Loaded) => void; say:
   const call = async (op: string, extra: object = {}) => (await api('POST', `/api/bw/${op}`, JSON.stringify({ port: Number(port) || 8087, ...extra }))).json()
   const guard = async (f: () => Promise<void>) => { setBusy(true); setMsg(''); try { await f() } catch (e) { setMsg((e as Error).message) } setBusy(false) }
   useEffect(() => { call('cli').then(setCli).catch(() => setCli(null)) }, []) // eslint-disable-line react-hooks/exhaustive-deps
-  const check = () => guard(async () => { try { setSt(await call('status')) } catch (e) { setSt(null); throw e } })
+  // Verbindung prüfen; läuft bw serve noch nicht, wird es automatisch gestartet (sofern angemeldet)
+  const connectInner = async () => {
+    try { setSt(await call('status')) }
+    catch (e) {
+      if (!/nicht erreichbar/.test((e as Error).message)) { setSt(null); throw e }
+      await call('start'); setSt(await call('status'))
+    }
+  }
+  const connect = () => guard(connectInner)
   const start = () => guard(async () => { await call('start'); setSt(await call('status')) })
   const hasCreds = how === 'apikey' ? !!(cid && csec) : how === 'password' ? !!mail : true
   const saveCreds = () => guard(async () => {
@@ -219,7 +227,7 @@ function BwConnect({ add, say, items, reload }: { add: (l: Loaded) => void; say:
   })
   const afterLogin = async (r: { ok: boolean; message?: string }) => {
     setMsg(r.ok ? '' : r.message || 'Anmeldung fehlgeschlagen')
-    if (r.ok) { say('Bei Bitwarden angemeldet'); setCli(await call('cli')) }
+    if (r.ok) { say('Bei Bitwarden angemeldet'); setCli(await call('cli')); await connectInner() }
   }
   const login = () => guard(async () => { const r = await call('login', { client_id: cid, client_secret: csec, server: srv }); setCsec(''); await afterLogin(r) })
   // E-Mail + Passwort: ein bw-Prozess läuft im Hintergrund und fragt bei Bedarf nach einem Code (Zwei-Faktor oder neues Gerät)
@@ -230,7 +238,7 @@ function BwConnect({ add, say, items, reload }: { add: (l: Loaded) => void; say:
   // SSO läuft im Browser: Status abfragen, bis es fertig ist
   useEffect(() => {
     if (cli?.sso !== 'running' && cli?.pw !== 'running' && cli?.pw !== 'needs_code') return
-    const t = setInterval(() => { call('cli').then(c => { setCli(c); if (c.sso === 'done') say('Per SSO bei Bitwarden angemeldet'); if (c.pw === 'done') say('Bei Bitwarden angemeldet') }).catch(() => {}) }, 1200)
+    const t = setInterval(() => { call('cli').then(c => { setCli(c); if (c.sso === 'done') say('Per SSO bei Bitwarden angemeldet'); if (c.pw === 'done') say('Bei Bitwarden angemeldet'); if (c.pw === 'done' || c.sso === 'done') connect() }).catch(() => {}) }, 1200)
     return () => clearInterval(t)
   }, [cli?.sso, cli?.pw]) // eslint-disable-line react-hooks/exhaustive-deps
   const unlock = () => guard(async () => {
@@ -253,6 +261,16 @@ function BwConnect({ add, say, items, reload }: { add: (l: Loaded) => void; say:
       {cli?.found && <p className="small ok-t"><Icon n="check" s={14} /> Bitwarden-CLI {cli.version} {cli.bundled ? '(vom Stick)' : '(im System)'}</p>}
       {cli?.found && <p className="small">{cli.login === 'unauthenticated' ? <><b className="warn-t" style={{ display: 'inline' }}>Noch nicht bei Bitwarden angemeldet.</b> Schritt 1: unten anmelden (API-Schlüssel, E-Mail + Passwort oder SSO). Schritt 2: <code>bw serve</code> starten, entsperren, laden.</> : cli.login ? <>Angemeldet{cli.email ? <> als <b>{cli.email}</b></> : null}. Weiter mit <code>bw serve</code> starten, entsperren, laden.</> : null}</p>}
       {cli?.found && (
+        <div className="stack" style={{ gap: 6 }}>
+          <label className="check"><input type="checkbox" checked={!!cli.remembered} disabled={busy} onChange={e => guard(async () => { await call('remember', { on: e.target.checked }); setCli(await call('cli')) })} />
+            Anmeldung dauerhaft merken (verschlüsselt in deinem Tresor)</label>
+          <p className="mut small" style={{ margin: 0 }}>{cli.remembered
+            ? 'Beim nächsten Start bist du bei Bitwarden noch angemeldet und gibst nur dein Bitwarden-Master-Passwort zum Entsperren ein. Bei E-Mail-Anmeldung entfällt die Code-Mail. Der Zustand liegt nur verschlüsselt im Tresor, nicht im Klartext auf dem Stick.'
+            : 'Ohne diese Option meldest du dich bei jedem Start neu an, bei E-Mail-Anmeldung samt neuem Code per Mail. Erst anmelden, dann wird die Anmeldung gesichert.'}</p>
+          {(cli.remembered || (cli.login && cli.login !== 'unauthenticated')) && <div><button className="btn danger" disabled={busy} onClick={() => guard(async () => { await call('forget'); setSt(null); setCli(await call('cli')); say('Abgemeldet und vergessen') })}>Abmelden und vergessen</button></div>}
+        </div>
+      )}
+      {cli?.found && (
         <details open={cli.login === 'unauthenticated' || undefined}>
           <summary className="small">Bei Bitwarden anmelden (ohne Terminal)</summary>
           <div className="stack" style={{ marginTop: 10 }}>
@@ -268,7 +286,7 @@ function BwConnect({ add, say, items, reload }: { add: (l: Loaded) => void; say:
                 <button key={k} role="tab" aria-selected={how === k} className={how === k ? 'on' : ''} onClick={() => { setHow(k); setMsg('') }}>{l}</button>
               ))}
             </div>
-            <p className="mut small">Der Anmeldezustand liegt in einem geschützten Temp-Ordner dieses Rechners (nicht auf dem Stick). Er wird beim Beenden gelöscht; nach einem Absturz räumt der nächste Start ihn weg. Du meldest dich bei jedem Start neu an. Bei einem EU-Konto: Server <code>https://vault.bitwarden.eu</code>.</p>
+            <p className="mut small">Der Anmeldezustand liegt in einem geschützten Temp-Ordner dieses Rechners (nicht auf dem Stick) und wird beim Beenden gelöscht; nach einem Absturz räumt der nächste Start ihn weg. Wenn du „Anmeldung dauerhaft merken“ wählst, wird er zusätzlich verschlüsselt in deinem Tresor abgelegt. Bei einem EU-Konto: Server <code>https://vault.bitwarden.eu</code>.</p>
             {how === 'apikey' && <>
               <p className="mut small"><b>Empfohlen.</b> Den persönlichen API-Schlüssel findest du in der Bitwarden-Web-App unter <b>Einstellungen → Sicherheit → Schlüssel → „API-Schlüssel anzeigen“</b> (englisch: Settings → Security → Keys → View API key), dort wird dein Master-Passwort abgefragt. Du brauchst <code>client_id</code> (beginnt mit <code>user.</code>) und <code>client_secret</code>. Der Schlüssel ersetzt dein Master-Passwort nicht, das brauchst du danach zum Entsperren. Er funktioniert auch bei FIDO2 oder Duo als Zwei-Faktor.</p>
               <input placeholder="client_id (user.…)" value={cid} onChange={e => setCid(e.target.value)} autoComplete="off" spellCheck={false} />
@@ -317,7 +335,7 @@ function BwConnect({ add, say, items, reload }: { add: (l: Loaded) => void; say:
       <div className="row">
         <label style={{ margin: 0, width: 110 }}>Port<input value={port} onChange={e => setPort(e.target.value.replace(/\D/g, ''))} inputMode="numeric" /></label>
         <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
-          <button className="btn" disabled={busy} onClick={check}>Verbindung prüfen</button>
+          <button className="btn" disabled={busy || cli?.login === 'unauthenticated'} onClick={connect}>{busy ? 'Verbinde …' : 'Verbindung prüfen'}</button>
           <button className="btn" disabled={busy || cli?.found === false || cli?.login === 'unauthenticated'} onClick={start} title={cli?.login === 'unauthenticated' ? 'Erst mit dem API-Schlüssel anmelden' : undefined}>bw serve starten</button>
         </div>
       </div>
