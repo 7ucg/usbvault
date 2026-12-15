@@ -5,6 +5,8 @@
 // Kryptografie (alles symmetrisch, 256 Bit → quantenresistent; Grover lässt ≥128 Bit übrig, kein RSA/ECC):
 //   Passwort --Argon2id--> KEK --entschlüsselt--> Vault-Key (zufällig, 32 Byte) --XChaCha20-Poly1305--> Index + Blobs
 //   Recovery-Key (zufällig, 32 Byte) entschlüsselt denselben Vault-Key → Passwort ändern/vergessen ohne Datenverlust.
+mod drive;
+mod peer;
 mod setup;
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -82,6 +84,7 @@ struct St {
     items: Vec<Item>,
     port: u16,
     quit: bool,
+    drive: drive::Drive,
 }
 
 fn rand_bytes<const N: usize>() -> [u8; N] {
@@ -218,14 +221,17 @@ impl St {
     }
 
     /// Legt einen neuen Tresor an und liefert den Recovery-Key (wird nur dieses eine Mal angezeigt).
-    fn create(&mut self, pw: &str) -> String {
+    fn create(&mut self, pw: &str) -> Option<String> {
+        if !self.drive.ok {
+            return None; // nie auf SSD/HDD, nur auf USB-Sticks
+        }
         fs::create_dir_all(&self.dir).expect("vault-Ordner");
         let (vk, rk) = (rand_bytes::<32>(), rand_bytes::<32>());
         self.rewrap(&vk, pw, hex::encode(seal(&rk, "vk-rec", &vk)));
         self.key = Some(vk);
         self.items.clear();
         self.save_index();
-        hex::encode(rk)
+        Some(hex::encode(rk))
     }
 
     fn load(&mut self, vk: Key) -> bool {
@@ -378,6 +384,13 @@ struct Pair {
 }
 
 fn handle(st: &mut St, rq: &mut Request) -> Resp {
+    // Mehrbenutzer-Rechner: Loopback-Ports sind für alle Benutzer offen, daher nur Verbindungen desselben Benutzers
+    if rq
+        .remote_addr()
+        .is_some_and(|a| peer::is_other_user(st.port, a.port()))
+    {
+        return text(403, "anderer Benutzer");
+    }
     // Schutz gegen DNS-Rebinding: nur echte Loopback-Hosts
     let host = header_val(rq, "Host");
     if host != format!("127.0.0.1:{}", st.port) && host != format!("localhost:{}", st.port) {
@@ -391,6 +404,10 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
         // CSRF: Browser senden bei Schreibzugriffen immer Origin; nur unsere eigene Seite ist erlaubt
         if header_val(rq, "Origin") != format!("http://{host}") {
             return text(403, "origin");
+        }
+        // Eigener Header: Fremdseiten müssten dafür eine CORS-Vorabprüfung bestehen, die der Server nie freigibt
+        if header_val(rq, "X-Usbvault") != "1" {
+            return text(403, "header");
         }
         // Größenlimit schon vor dem Lesen (auch vor dem Login); chunked wird abgelehnt, fehlende Länge = kein Body
         let max = match (&method, parts.as_slice()) {
@@ -440,6 +457,7 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                 "unlocked": session(st, rq),
                 "dir": st.dir.display().to_string(),
                 "port": st.port,
+                "drive": st.drive,
             }));
         }
         (Method::Post, ["api", "unlock"]) => {
@@ -456,7 +474,16 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                 if pw.chars().count() < 8 {
                     return text(400, "Passwort zu kurz (min. 8 Zeichen)");
                 }
-                Some(st.create(&pw))
+                let Some(rk) = st.create(&pw) else {
+                    return text(
+                        403,
+                        &format!(
+                            "Ein Tresor darf nur auf einem USB-Stick angelegt werden. Dieser Ordner liegt auf: {}.",
+                            st.drive.kind
+                        ),
+                    );
+                };
+                Some(rk)
             };
             return start_session(st, json(&serde_json::json!({ "recovery": rec })));
         }
@@ -696,7 +723,9 @@ fn serve() {
         Ok(s) => s,
         Err(_) => {
             // Läuft derselbe Tresor schon? Dann nur das Browserfenster dorthin öffnen statt eine zweite Instanz zu starten.
-            if probe(PORT).as_deref() == Some(dir.display().to_string().as_str()) {
+            if !peer::listener_is_other_user(PORT)
+                && probe(PORT).as_deref() == Some(dir.display().to_string().as_str())
+            {
                 open_browser(PORT);
                 return;
             }
@@ -709,6 +738,16 @@ fn serve() {
         dir.display()
     ));
     open_browser(port);
+    let drive = drive::check(&dir);
+    log(&format!(
+        "Laufwerk: {} ({})",
+        drive.kind,
+        if drive.ok {
+            "Tresor erlaubt"
+        } else {
+            "kein neuer Tresor möglich"
+        }
+    ));
     let mut st = St {
         dir,
         key: None,
@@ -716,6 +755,7 @@ fn serve() {
         items: vec![],
         port,
         quit: false,
+        drive,
     };
     for mut rq in server.incoming_requests() {
         let r = handle(&mut st, &mut rq);
@@ -742,6 +782,7 @@ mod tests {
             items: vec![],
             port: 0,
             quit: false,
+            drive: drive::Drive::allow_for_tests(),
         }
     }
     fn tmp() -> PathBuf {
@@ -779,7 +820,7 @@ mod tests {
     fn create_unlock_change_recover() {
         let dir = tmp();
         let mut a = mk(&dir);
-        let rec = a.create("master-pw-1");
+        let rec = a.create("master-pw-1").unwrap();
         a.items.push(Item {
             id: "1".into(),
             kind: "text".into(),

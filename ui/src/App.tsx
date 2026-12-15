@@ -3,7 +3,7 @@ import Detail from './Detail'
 import Icon from './Icon'
 import Import from './Import'
 import StickSetup from './StickSetup'
-import { Audit, Auth, Brand, Settings, type Prefs } from './Screens'
+import { Audit, Auth, Brand, Settings, type DriveInfo, type Prefs } from './Screens'
 import { api, fmtSize, getJson, quitApp, store, tagsOf, type Item, type Kind } from './lib'
 
 type View = 'all' | 'fav' | Kind | 'audit' | 'settings' | 'import' | 'stick' | `tag:${string}`
@@ -15,6 +15,7 @@ const NAV: [View, string, string][] = [
 export default function App() {
   const [phase, setPhase] = useState<'boot' | 'auth' | 'app' | 'bye'>('boot')
   const [dir, setDir] = useState('')
+  const [drive, setDrive] = useState<DriveInfo>({ ok: false, kind: '…', device: '' })
   const [exists, setExists] = useState(true)
   const [legacy, setLegacy] = useState(false)
   const [prefs, setPrefsState] = useState<Prefs>(() => store.get('prefs', { theme: 'auto', idle: 10, clip: 30 }))
@@ -26,16 +27,16 @@ export default function App() {
   }, [prefs.theme])
 
   useEffect(() => {
-    fetch('/api/state').then(r => r.json()).then(s => { setExists(s.exists); setLegacy(s.legacy); setDir(s.dir ?? ''); setPhase(s.unlocked ? 'app' : 'auth') })
+    fetch('/api/state').then(r => r.json()).then(s => { setExists(s.exists); setLegacy(s.legacy); setDir(s.dir ?? ''); setDrive(s.drive ?? { ok: false, kind: 'unbekannt', device: '' }); setPhase(s.unlocked ? 'app' : 'auth') })
   }, [])
 
   const quit = async () => { await quitApp(); setPhase('bye') }
   if (phase === 'boot') return null
   if (phase === 'bye') return <div className="auth"><div className="auth-card"><Brand size={44} /><h1>USB Vault beendet</h1><p className="mut">Du kannst dieses Browser-Tab jetzt schließen. Zum Weiterarbeiten starte das Programm erneut.</p></div></div>
-  return phase === 'auth' ? <Auth exists={exists} legacy={legacy} dir={dir} onDone={() => setPhase('app')} onQuit={quit} /> : <Vault prefs={prefs} setPrefs={setPrefs} dir={dir} onQuit={quit} />
+  return phase === 'auth' ? <Auth exists={exists} legacy={legacy} dir={dir} drive={drive} onDone={() => setPhase('app')} onQuit={quit} /> : <Vault prefs={prefs} setPrefs={setPrefs} dir={dir} drive={drive} onQuit={quit} />
 }
 
-function Vault({ prefs, setPrefs, dir, onQuit }: { prefs: Prefs; setPrefs: (p: Prefs) => void; dir: string; onQuit: () => void }) {
+function Vault({ prefs, setPrefs, dir, drive, onQuit }: { prefs: Prefs; setPrefs: (p: Prefs) => void; dir: string; drive: DriveInfo; onQuit: () => void }) {
   const [items, setItems] = useState<Item[]>([])
   const [view, setView] = useState<View>('all')
   const [sel, setSel] = useState<string | null>(null)
@@ -145,7 +146,7 @@ function Vault({ prefs, setPrefs, dir, onQuit }: { prefs: Prefs; setPrefs: (p: P
       {view === 'audit' && <Audit items={items} open={id => { setView('all'); setSel(id) }} />}
       {view === 'import' && <Import items={items} reload={load} say={say} openAudit={() => setView('audit')} />}
       {view === 'stick' && <div className="panel scroll"><h2>USB-Stick einrichten</h2><section className="card"><StickSetup /></section></div>}
-      {view === 'settings' && <Settings prefs={prefs} setPrefs={setPrefs} say={say} dir={dir} />}
+      {view === 'settings' && <Settings prefs={prefs} setPrefs={setPrefs} say={say} dir={dir} drive={drive} />}
 
       {!wide && <>
         <section className="listcol" aria-label="Einträge">

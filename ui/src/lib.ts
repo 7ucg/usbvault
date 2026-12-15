@@ -6,7 +6,7 @@ export interface Item {
 export interface Info { cipher: string; kdf: string | null; items: number; orig: number; stored: number }
 
 export async function api(method: string, url: string, body?: BodyInit) {
-  const r = await fetch(url, { method, body })
+  const r = await fetch(url, { method, body, headers: { 'X-Usbvault': '1' } })
   if (r.status === 401) { location.reload(); throw new Error('gesperrt') }
   if (!r.ok) throw new Error(await r.text())
   return r
@@ -66,4 +66,4 @@ export async function totpCode(input: string): Promise<string | null> {
   return String(n % 1_000_000).padStart(6, '0')
 }
 
-export async function quitApp() { await fetch('/api/quit', { method: 'POST' }).catch(() => {}) }
+export async function quitApp() { await fetch('/api/quit', { method: 'POST', headers: { 'X-Usbvault': '1' } }).catch(() => {}) }

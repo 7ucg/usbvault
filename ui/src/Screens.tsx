@@ -21,7 +21,9 @@ export function Meter({ pw }: { pw: string }) {
 
 type Mode = 'login' | 'create' | 'recover'
 
-export function Auth({ exists, legacy, dir, onDone, onQuit }: { exists: boolean; legacy: boolean; dir: string; onDone: () => void; onQuit: () => void }) {
+export interface DriveInfo { ok: boolean; kind: string; device: string }
+
+export function Auth({ exists, legacy, dir, drive, onDone, onQuit }: { exists: boolean; legacy: boolean; dir: string; drive: DriveInfo; onDone: () => void; onQuit: () => void }) {
   const [stick, setStick] = useState(false)
   const [mode, setMode] = useState<Mode>(exists ? 'login' : 'create')
   const [pw, setPw] = useState(''); const [pw2, setPw2] = useState(''); const [rk, setRk] = useState('')
@@ -66,7 +68,13 @@ export function Auth({ exists, legacy, dir, onDone, onQuit }: { exists: boolean;
           {mode === 'login' && 'Alles liegt komprimiert und verschlüsselt auf diesem Stick.'}
           {mode === 'recover' && 'Gib deinen Recovery-Key ein und lege ein neues Master-Passwort fest. Deine Daten bleiben erhalten.'}
         </p>
-        {mode === 'create' && (
+        {mode === 'create' && !drive.ok && (
+          <div className="notice bad"><Icon n="warn" s={16} /><span><b>Hier kann kein Tresor angelegt werden.</b> Dieser Ordner liegt auf: {drive.kind}{drive.device ? ` (${drive.device})` : ''}. Ein Tresor darf nur auf einem USB-Stick entstehen, nie auf einer SSD oder Festplatte. Starte das Programm von deinem USB-Stick oder richte unten einen Stick ein.</span></div>
+        )}
+        {mode === 'create' && drive.ok && (
+          <div className="notice ok"><Icon n="check" s={16} /><span>Laufwerk: {drive.kind}{drive.device ? ` (${drive.device})` : ''}. Hier darf ein Tresor angelegt werden.</span></div>
+        )}
+        {mode === 'create' && drive.ok && (
           <div className="notice"><Icon n="warn" s={16} /><span>Hier gibt es noch keinen Tresor. Hast du schon einen, starte das Programm von dem Ort, an dem er liegt (immer dieselbe Kopie auf dem Stick), sonst entsteht ein neuer, leerer Tresor.</span></div>
         )}
         {mode === 'recover' && <input placeholder="Recovery-Key (64 Zeichen, mit oder ohne Bindestriche)" value={rk} onChange={e => setRk(e.target.value)} autoComplete="off" spellCheck={false} />}
@@ -76,7 +84,7 @@ export function Auth({ exists, legacy, dir, onDone, onQuit }: { exists: boolean;
           <input type="password" placeholder="Wiederholen" value={pw2} onChange={e => setPw2(e.target.value)} autoComplete="off" />
         </>}
         <div className="err" role="alert">{err}</div>
-        <button className="btn primary big" disabled={busy || !pw}>{busy ? 'Entschlüssele …' : mode === 'create' ? 'Tresor anlegen' : mode === 'login' ? 'Entsperren' : 'Wiederherstellen'}</button>
+        <button className="btn primary big" disabled={busy || !pw || (mode === 'create' && !drive.ok)}>{busy ? 'Entschlüssele …' : mode === 'create' ? 'Tresor anlegen' : mode === 'login' ? 'Entsperren' : 'Wiederherstellen'}</button>
         {exists && <button type="button" className="link" onClick={() => { setMode(mode === 'recover' ? 'login' : 'recover'); setErr('') }}>
           {mode === 'recover' ? 'Zurück zur Anmeldung' : 'Passwort vergessen? Recovery-Key nutzen'}</button>}
         <div className="foot"><Icon n="shield" s={14} /> XChaCha20-Poly1305 · Argon2id · quantenresistent</div>
@@ -114,7 +122,7 @@ function RecoveryKey({ rk, onDone }: { rk: string; onDone: () => void }) {
   )
 }
 
-export function Settings({ prefs, setPrefs, say, dir }: { prefs: Prefs; setPrefs: (p: Prefs) => void; say: (m: string) => void; dir: string }) {
+export function Settings({ prefs, setPrefs, say, dir, drive }: { prefs: Prefs; setPrefs: (p: Prefs) => void; say: (m: string) => void; dir: string; drive: DriveInfo }) {
   const [info, setInfo] = useState<Info | null>(null)
   const [old, setOld] = useState(''); const [nw, setNw] = useState(''); const [nw2, setNw2] = useState(''); const [err, setErr] = useState('')
   useEffect(() => { getJson<Info>('/api/info').then(setInfo) }, [])
@@ -135,6 +143,7 @@ export function Settings({ prefs, setPrefs, say, dir }: { prefs: Prefs; setPrefs
           <dt>Verfahren</dt><dd>{info?.cipher ?? '…'}</dd>
           <dt>Schlüsselableitung</dt><dd>{info?.kdf ?? '…'}</dd>
           <dt>Tresor-Ordner</dt><dd className="mono" style={{ wordBreak: 'break-all' }}>{dir}</dd>
+          <dt>Laufwerk</dt><dd>{drive.kind}{drive.device ? ` (${drive.device})` : ''}</dd>
           <dt>Einträge</dt><dd>{info?.items ?? '…'}</dd>
           <dt>Dateien</dt><dd>{info ? `${fmtSize(info.orig)} → ${fmtSize(info.stored)} auf dem Stick${saved ? ` (−${saved} %)` : ''}` : '…'}</dd>
         </dl>
