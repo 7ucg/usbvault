@@ -568,6 +568,16 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
             if !bw::valid_port(r.port) || r.port == st.port {
                 return text(400, "Ungültiger Port");
             }
+            // Das Master-Passwort darf nur an einen Prozess des eigenen Benutzers gehen (nicht an ein untergeschobenes bw serve)
+            if *op != "start"
+                && !peer::listener_uids(r.port).is_empty()
+                && !peer::listener_trusted(r.port)
+            {
+                return text(
+                    403,
+                    "Auf diesem Port lauscht ein Programm eines anderen Benutzers. Es werden keine Daten gesendet.",
+                );
+            }
             let fail = |e: String| text(502, &e);
             let parse = |b: &str| serde_json::from_str::<serde_json::Value>(b).unwrap_or_default();
             return match *op {
@@ -632,6 +642,11 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                         Ok(c) => {
                             st.bw_child = Some(c);
                             std::thread::sleep(std::time::Duration::from_millis(1500));
+                            // Endet bw sofort wieder (nicht angemeldet, Port belegt, …), nicht "gestartet" melden
+                            if st.bw_child.as_mut().is_some_and(|c| c.try_wait().ok().flatten().is_some()) {
+                                st.bw_child = None;
+                                return fail("bw serve hat sich sofort beendet (nicht angemeldet oder Port belegt?). Führe einmalig `bw login` aus.".into());
+                            }
                             json(&serde_json::json!({ "started": true }))
                         }
                         Err(_) => fail("Bitwarden-CLI (bw) nicht gefunden. Installation: bitwarden.com/help/cli".into()),
