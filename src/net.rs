@@ -3,7 +3,12 @@
 // (2FA-Codes) und die Zwischenablage nur in "sicheren Kontexten" bereit, nicht für http://192.168.x.x.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Nur Adressen aus privaten Netzen (RFC 1918, Link-Local, ULA) oder Loopback. Alles andere (z. B. per Portweiterleitung) wird abgewiesen.
 pub fn is_private(ip: IpAddr) -> bool {
@@ -102,6 +107,106 @@ pub fn host_ok(host: &str, port: u16) -> bool {
     h == "localhost" || hostname().is_some_and(|n| h == n || h == format!("{n}.local"))
 }
 
+// ---------- Vorschaltung: HTTPS durchreichen, einfaches HTTP auf https:// umleiten ----------
+// Wer "192.168.x.x:47832" ohne https:// eintippt, bekäme sonst nur eine leere Antwort. Die Vorschaltung erkennt am ersten Byte,
+// ob es TLS ist (0x16), und leitet sonst um. TLS-Verbindungen gehen an den internen HTTPS-Server auf 127.0.0.1;
+// die echte Client-Adresse merkt sich die Vorschaltung unter dem lokalen Port der weitergeleiteten Verbindung.
+
+pub type Peers = Arc<Mutex<HashMap<u16, SocketAddr>>>;
+static CONNS: AtomicUsize = AtomicUsize::new(0);
+const MAX_CONNS: usize = 256;
+const IDLE: Duration = Duration::from_secs(120);
+
+/// Antwort auf eine einfache HTTP-Anfrage: Umleitung auf https:// (nur für erlaubte Host-Header, immer auf "/").
+pub fn plain_reply(request: &[u8], port: u16) -> Vec<u8> {
+    let head = String::from_utf8_lossy(request);
+    let host = head.lines().find_map(|l| {
+        l.split_once(':')
+            .filter(|(k, _)| k.eq_ignore_ascii_case("host"))
+            .map(|(_, v)| v.trim().to_string())
+    });
+    match host {
+        Some(h) if host_ok(&h, port) => {
+            format!("HTTP/1.1 301 Moved Permanently\r\nLocation: https://{h}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+        }
+        _ => b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 29\r\nConnection: close\r\n\r\nBitte https:// verwenden.\r\n\r\n".to_vec(),
+    }
+}
+
+fn redirect(mut c: TcpStream, port: u16) {
+    let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = [0u8; 4096];
+    let mut n = 0;
+    while n < buf.len() {
+        match c.read(&mut buf[n..]) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => {
+                n += k;
+                if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = c.write_all(&plain_reply(&buf[..n], port));
+    let _ = c.shutdown(Shutdown::Both);
+}
+
+fn tunnel(c: TcpStream, client: SocketAddr, inner: u16, peers: &Peers) {
+    let Ok(up) = TcpStream::connect(("127.0.0.1", inner)) else {
+        return;
+    };
+    let Ok(lp) = up.local_addr().map(|a| a.port()) else {
+        return;
+    };
+    if let Ok(mut m) = peers.lock() {
+        m.insert(lp, client);
+    }
+    let _ = c.set_read_timeout(Some(IDLE));
+    let _ = up.set_read_timeout(Some(IDLE));
+    if let (Ok(mut c2), Ok(mut up2)) = (c.try_clone(), up.try_clone()) {
+        let t = std::thread::spawn(move || {
+            let _ = io::copy(&mut c2, &mut up2);
+            let _ = up2.shutdown(Shutdown::Both);
+        });
+        let _ = io::copy(&mut &up, &mut &c);
+        let _ = c.shutdown(Shutdown::Both);
+        let _ = up.shutdown(Shutdown::Both);
+        let _ = t.join();
+    }
+    if let Ok(mut m) = peers.lock() {
+        if m.get(&lp) == Some(&client) {
+            m.remove(&lp);
+        }
+    }
+}
+
+/// Nimmt Verbindungen auf dem öffentlichen Port an (blockiert, bis `stop` gesetzt und eine Verbindung eingegangen ist).
+pub fn run_front(l: TcpListener, inner: u16, port: u16, peers: Peers, stop: Arc<AtomicBool>) {
+    for c in l.incoming() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(c) = c else { continue };
+        let Ok(client) = c.peer_addr() else { continue };
+        if !is_private(client.ip()) || CONNS.load(Ordering::Relaxed) >= MAX_CONNS {
+            continue; // fremdes Netz oder zu viele offene Verbindungen: Verbindung wird sofort geschlossen
+        }
+        CONNS.fetch_add(1, Ordering::Relaxed);
+        let peers = peers.clone();
+        std::thread::spawn(move || {
+            let _ = c.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut first = [0u8; 1];
+            match c.peek(&mut first) {
+                Ok(1) if first[0] == 0x16 => tunnel(c, client, inner, &peers),
+                Ok(1) => redirect(c, port),
+                _ => {}
+            }
+            CONNS.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Cert {
     pub cert_pem: String,
@@ -187,6 +292,30 @@ mod tests {
             "fremder Name (DNS-Rebinding)"
         );
         assert!(!host_ok("192.168.1.20", 47832), "ohne Port");
+    }
+
+    #[test]
+    fn plain_http_is_redirected_to_https() {
+        let r = String::from_utf8(plain_reply(
+            b"GET /evil?x=1 HTTP/1.1\r\nHost: 192.168.1.20:47832\r\n\r\n",
+            47832,
+        ))
+        .unwrap();
+        assert!(
+            r.starts_with("HTTP/1.1 301")
+                && r.contains("Location: https://192.168.1.20:47832/\r\n"),
+            "{r}"
+        );
+        for bad in [
+            &b"GET / HTTP/1.1\r\nHost: evil.example.com:47832\r\n\r\n"[..],
+            b"GET / HTTP/1.1\r\n\r\n",
+            b"\x00\x01",
+        ] {
+            assert!(
+                String::from_utf8_lossy(&plain_reply(bad, 47832)).starts_with("HTTP/1.1 400"),
+                "fremder Host: keine Umleitung"
+            );
+        }
     }
 
     #[test]

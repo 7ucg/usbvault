@@ -149,9 +149,11 @@ struct St {
 
 /// Laufender Netzwerk-Zugang.
 struct Lan {
-    server: Arc<Server>,
-    port: u16,
+    server: Arc<Server>, // interner HTTPS-Server auf 127.0.0.1
+    port: u16,           // öffentlicher Port (Vorschaltung)
     fp: String,
+    peers: net::Peers,
+    stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Eine Anfrage auf dem Weg zur Hauptschleife (lan = kam über das Netzwerk; body = schon gelesener kleiner Inhalt).
@@ -772,6 +774,8 @@ fn lan_info(st: &St) -> serde_json::Value {
 
 fn lan_disable(st: &mut St) {
     if let Some(l) = st.lan.take() {
+        l.stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", l.port)); // weckt die Vorschaltung, damit sie den Port freigibt
         l.server.unblock();
     }
 }
@@ -806,23 +810,29 @@ fn lan_enable(st: &mut St) -> Result<(), String> {
             c
         }
     };
-    let cfg = |port: u16| -> Result<ServerConfig, String> {
-        Ok(ServerConfig {
-            addr: ConfigListenAddr::from_socket_addrs(("0.0.0.0", port))
-                .map_err(|e| e.to_string())?,
-            ssl: Some(SslConfig {
-                certificate: cert.cert_pem.clone().into_bytes(),
-                private_key: cert.key_pem.clone().into_bytes(),
-            }),
-        })
-    };
-    let server = Server::new(cfg(LAN_PORT)?)
-        .or_else(|_| Server::new(cfg(0)?)) // Port belegt: freien nehmen
+    // Interner HTTPS-Server nur auf Loopback; davor die Vorschaltung auf dem öffentlichen Port
+    let server = Server::new(ServerConfig {
+        addr: ConfigListenAddr::from_socket_addrs(("127.0.0.1", 0)).map_err(|e| e.to_string())?,
+        ssl: Some(SslConfig {
+            certificate: cert.cert_pem.clone().into_bytes(),
+            private_key: cert.key_pem.clone().into_bytes(),
+        }),
+    })
+    .map_err(|e| e.to_string())?;
+    let inner = server.server_addr().to_ip().ok_or("Adresse")?.port();
+    let front = std::net::TcpListener::bind(("0.0.0.0", LAN_PORT))
+        .or_else(|_| std::net::TcpListener::bind(("0.0.0.0", 0))) // Port belegt: freien nehmen
         .map_err(|e| e.to_string())?;
-    let port = server.server_addr().to_ip().ok_or("Adresse")?.port();
+    let port = front.local_addr().map_err(|e| e.to_string())?.port();
     let server = Arc::new(server);
     let s2 = server.clone();
     std::thread::spawn(move || lan_listener(s2, tx));
+    let peers: net::Peers = Arc::default();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let (p, s) = (peers.clone(), stop.clone());
+        std::thread::spawn(move || net::run_front(front, inner, port, p, s));
+    }
     log(&format!(
         "Netzwerk-Zugang an: https://…:{port}/ (nur private Netze)"
     ));
@@ -830,6 +840,8 @@ fn lan_enable(st: &mut St) -> Result<(), String> {
         server,
         port,
         fp: cert.fp,
+        peers,
+        stop,
     });
     Ok(())
 }
@@ -878,9 +890,19 @@ fn handle(st: &mut St, rq: &mut Request, lan: bool) -> Resp {
         st.port
     };
     let host = header_val(rq, "Host");
+    // Netzwerk: echte Client-Adresse aus der Vorschaltung (ohne Eintrag, z. B. direkter Zugriff auf den internen Port: abweisen)
+    let peer: Option<std::net::SocketAddr> = if lan {
+        rq.remote_addr().and_then(|a| {
+            st.lan
+                .as_ref()
+                .and_then(|l| l.peers.lock().ok().and_then(|m| m.get(&a.port()).copied()))
+        })
+    } else {
+        None
+    };
     if lan {
         // Netzwerk: nur Clients aus privaten Netzen und nur bekannte Host-Namen
-        if !rq.remote_addr().is_some_and(|a| net::is_private(a.ip())) {
+        if !peer.is_some_and(|a| net::is_private(a.ip())) {
             return text(403, "netz");
         }
         if lp == 0 || !net::host_ok(&host, lp) {
@@ -991,7 +1013,7 @@ fn handle(st: &mut St, rq: &mut Request, lan: bool) -> Resp {
             }
             let rec = if hdr_name(&st.dir).exists() {
                 if !st.unlock(&pw) {
-                    failed(st, who, rq.remote_addr().map(|a| a.ip().to_string()));
+                    failed(st, who, peer.map(|a| a.ip().to_string()));
                     return text(403, "falsches Passwort");
                 }
                 None
@@ -1031,7 +1053,7 @@ fn handle(st: &mut St, rq: &mut Request, lan: bool) -> Resp {
                 );
             }
             if !st.recover(&p.a, &p.b) {
-                failed(st, who, rq.remote_addr().map(|a| a.ip().to_string()));
+                failed(st, who, peer.map(|a| a.ip().to_string()));
                 return text(403, "Recovery-Key ungültig");
             }
             st.fails[who] = (0, 0);

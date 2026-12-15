@@ -65,6 +65,7 @@ export default function Net({ say }: { say: (m: string) => void }) {
         <ul className="small" style={{ paddingLeft: 18, display: 'grid', gap: 4 }}>
           <li>Jeder im selben Netzwerk sieht die Anmeldeseite. Schutz bieten das Master-Passwort und eine wachsende Wartezeit nach Fehlversuchen (bis 17 Minuten). Schalte das nie in öffentlichen WLANs (Café, Hotel) ein.</li>
           <li>Nur Geräte aus privaten Netzen werden angenommen. Stick einrichten, Beenden und Bitwarden-Anbindung gibt es über das Netzwerk nicht, und einen neuen Tresor kann man nur an diesem Gerät anlegen.</li>
+          <li>Handy nicht erreichbar? Es muss im selben WLAN/LAN sein wie dieser Rechner (nicht im Gastnetz, nicht über mobile Daten, ohne VPN). Manche Router (z. B. Fritz!Box-Gastzugang) trennen WLAN-Geräte voneinander. Tippst du die Adresse von Hand ein, wird auch ein fehlendes <code>https://</code> automatisch ergänzt.</li>
           <li>„Sperren“ sperrt den Tresor für alle Geräte. Mit „Beenden“ oder dem Abziehen des Sticks ist der Zugang weg.</li>
           <li>Das Programm lauscht auf allen Netzwerkschnittstellen. Erreichen andere Geräte die Adresse trotzdem nicht, blockiert die Firewall den Port {i?.port ?? i?.port_wanted ?? 47832}. Windows fragt beim ersten Mal („Zugriff zulassen“, nur private Netzwerke). Andere Linux-Firewalls: Port {i?.port ?? i?.port_wanted ?? 47832}/tcp freigeben (z. B. <code>sudo ufw allow {i?.port ?? i?.port_wanted ?? 47832}/tcp</code>).</li>
         </ul>
