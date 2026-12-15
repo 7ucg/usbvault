@@ -1,4 +1,4 @@
-export type Kind = 'password' | 'text' | 'file' | 'passkey' | 'vpn' | 'totp' | 'app'
+export type Kind = 'password' | 'text' | 'file' | 'passkey' | 'vpn' | 'totp' | 'app' | 'bitwarden'
 export interface Item {
   id: string; kind: Kind; name: string; user: string; secret: string; url: string
   note: string; tags: string; totp: string; fav: boolean; extra: Record<string, string>; size: number; stored: number; ts: number
@@ -58,6 +58,7 @@ export const KINDS: { kind: Kind; label: string; plural: string; icon: string; b
   { kind: 'passkey', label: 'Passkey', plural: 'Passkeys', icon: 'passkey' },
   { kind: 'vpn', label: 'VPN', plural: 'VPN', icon: 'globe', blob: true },
   { kind: 'app', label: 'Anwendung', plural: 'Anwendungen', icon: 'box' },
+  { kind: 'bitwarden', label: 'Bitwarden-Zugang', plural: 'Bitwarden-Zugänge', icon: 'link' },
   { kind: 'text', label: 'Notiz', plural: 'Notizen', icon: 'note', blob: true },
   { kind: 'file', label: 'Datei', plural: 'Dateien', icon: 'file' },
 ]

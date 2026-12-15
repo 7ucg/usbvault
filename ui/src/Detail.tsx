@@ -141,6 +141,28 @@ export default function Detail({ item, reload, say, copy, onGone, onBack }: Prop
         <label>Notiz<textarea rows={2} value={f.note} onChange={e => set('note', e.target.value)} /></label>
       </>}
 
+      {item.kind === 'bitwarden' && <>
+        <div className="notice"><Icon n="warn" s={16} /><span>Gespeichert wird nur, was zum Anmelden an dein lokales <code>bw</code> nötig ist. Dein <b>Bitwarden-Master-Passwort und Zwei-Faktor-Codes werden nie gespeichert</b>. Die Karte „Bitwarden verbinden“ (Import &amp; Export) nutzt diesen Eintrag zum Anmelden.</span></div>
+        <label>Anmeldeart
+          <select value={ex('method') || 'apikey'} onChange={e => setEx('method', e.target.value)}>
+            <option value="apikey">API-Schlüssel</option><option value="password">E-Mail + Passwort</option><option value="sso">SSO</option>
+          </select></label>
+        {(ex('method') || 'apikey') === 'apikey' && <>
+          <Field label="client_id (user.…)" value={f.user} onChange={v => set('user', v)} copy={copy} what="client_id" mono />
+          <Field label="client_secret" value={f.secret} onChange={v => set('secret', v)} copy={copy} what="client_secret" secret />
+        </>}
+        {ex('method') === 'password' && <>
+          <Field label="E-Mail-Adresse" value={f.user} onChange={v => set('user', v)} copy={copy} what="E-Mail" />
+          <label>Zwei-Faktor-Art
+            <select value={ex('twofa')} onChange={e => setEx('twofa', e.target.value)}>
+              <option value="">Keine</option><option value="0">Authenticator-App</option><option value="1">E-Mail-Code</option><option value="3">YubiKey (OTP)</option>
+            </select></label>
+        </>}
+        {ex('method') === 'sso' && <Field label="Organisationskennung" value={ex('identifier')} onChange={v => setEx('identifier', v)} />}
+        <Field label="Server (leer = Bitwarden-Cloud, EU: https://vault.bitwarden.eu)" value={f.url} onChange={v => set('url', v)} placeholder="https://…" />
+        <label>Notiz<textarea rows={2} value={f.note} onChange={e => set('note', e.target.value)} /></label>
+      </>}
+
       {item.kind === 'text' && <label>Inhalt<textarea className="big mono" value={text ?? ''} onChange={e => setText(e.target.value)} disabled={text === null} /></label>}
       {item.kind === 'file' && <Preview name={item.name} src={src} />}
 

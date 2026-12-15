@@ -24,7 +24,7 @@ export function toBitwarden(items: Item[], content: Record<string, string>) {
         keyValue: x.private_key ?? '', rpId: x.rp_id ?? '', rpName: x.rp_name ?? i.name, userHandle: x.user_handle ?? '', userName: i.user || null,
         userDisplayName: x.user_display_name ?? null, counter: x.counter ?? '0', discoverable: x.discoverable ?? 'true', creationDate: x.created ?? null }] }) })
     } else if (i.kind === 'text' || i.kind === 'vpn') out.push({ ...base, type: 2, notes: content[i.id] ?? '', secureNote: { type: 0 } })
-    else skipped++ // Dateien kennt das Bitwarden-JSON nicht
+    else skipped++ // Dateien kennt das Bitwarden-JSON nicht; Bitwarden-Zugänge (API-Schlüssel) werden nie exportiert
   }
   return { data: { encrypted: false, folders, items: out }, skipped }
 }

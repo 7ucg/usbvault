@@ -84,7 +84,7 @@ export default function Import({ items, reload, say, openAudit }: { items: Item[
         <div className="chips">{SOURCES.map(s => <span key={s} className="chip">{s}</span>)}</div>
         <p className="mut small">Nicht lesbar: verschlüsselte Exporte (Bitwarden, Aegis, passwortgeschützte 2FAS-Backups), <code>.kdbx</code>, <code>.1pux</code>. Ein Google-Authenticator-QR-Code muss als Text-Link (<code>otpauth-migration://…</code>) vorliegen, Bilder werden nicht gelesen. Exportiere dort stattdessen als CSV oder JSON (unverschlüsselt) bzw. KeePass als XML.</p>
       </section>
-      <BwConnect add={l => { setLoaded(x => [...x, l]); setDone(null) }} say={say} />
+      <BwConnect add={l => { setLoaded(x => [...x, l]); setDone(null) }} say={say} items={items} reload={reload} />
 
       {loaded.map((l, i) => (
         <section className="card" key={i}>
@@ -178,7 +178,7 @@ interface BwState { status?: string; email?: string; server?: string }
 interface BwCli { found: boolean; bundled: boolean; version: string | null; path: string; login?: string | null; email?: string | null; sso?: string; sso_message?: string | null }
 
 /** Lokale Verbindung zum Bitwarden-CLI (`bw serve`): Einträge lesen und in die Importvorschau laden. Experimentell. */
-function BwConnect({ add, say }: { add: (l: Loaded) => void; say: (m: string) => void }) {
+function BwConnect({ add, say, items, reload }: { add: (l: Loaded) => void; say: (m: string) => void; items: Item[]; reload: () => Promise<void> }) {
   const [port, setPort] = useState('8087')
   const [cli, setCli] = useState<BwCli | null>(null)
   const [st, setSt] = useState<BwState | null>(null)
@@ -188,11 +188,34 @@ function BwConnect({ add, say }: { add: (l: Loaded) => void; say: (m: string) =>
   const [mail, setMail] = useState(''); const [lpw, setLpw] = useState(''); const [meth, setMeth] = useState(''); const [code, setCode] = useState(''); const [org, setOrg] = useState('')
   const [msg, setMsg] = useState('')
   const [busy, setBusy] = useState(false)
+  const [selId, setSelId] = useState('')
+  const saved = items.filter(x => x.kind === 'bitwarden')
+  // Gespeicherten Zugang in das Formular laden (Master-Passwort und 2FA-Code werden nie gespeichert)
+  const pick = (id: string) => {
+    setSelId(id)
+    const s = saved.find(x => x.id === id); if (!s) return
+    const m = (s.extra?.method as 'apikey' | 'password' | 'sso') || 'apikey'
+    setHow(m); setSrv(s.url); setMsg('')
+    if (m === 'apikey') { setCid(s.user); setCsec(s.secret) }
+    if (m === 'password') { setMail(s.user); setMeth(s.extra?.twofa ?? ''); setLpw('') }
+    if (m === 'sso') setOrg(s.extra?.identifier ?? '')
+  }
+  useEffect(() => { if (saved.length === 1 && !selId && !cid && !mail && !org) pick(saved[0].id) }, [saved.length]) // eslint-disable-line react-hooks/exhaustive-deps
   const call = async (op: string, extra: object = {}) => (await api('POST', `/api/bw/${op}`, JSON.stringify({ port: Number(port) || 8087, ...extra }))).json()
   const guard = async (f: () => Promise<void>) => { setBusy(true); setMsg(''); try { await f() } catch (e) { setMsg((e as Error).message) } setBusy(false) }
   useEffect(() => { call('cli').then(setCli).catch(() => setCli(null)) }, []) // eslint-disable-line react-hooks/exhaustive-deps
   const check = () => guard(async () => { try { setSt(await call('status')) } catch (e) { setSt(null); throw e } })
   const start = () => guard(async () => { await call('start'); setSt(await call('status')) })
+  const hasCreds = how === 'apikey' ? !!(cid && csec) : how === 'password' ? !!mail : true
+  const saveCreds = () => guard(async () => {
+    const label = how === 'apikey' ? cid : how === 'password' ? mail : org || 'SSO'
+    const body = { kind: 'bitwarden', name: `Bitwarden (${label})`, user: how === 'apikey' ? cid : how === 'password' ? mail : '', secret: how === 'apikey' ? csec : '', url: srv,
+      extra: { method: how, twofa: how === 'password' ? meth : '', identifier: how === 'sso' ? org : '' } }
+    const old = saved.find(x => x.id === selId)
+    if (old) await api('PUT', `/api/item/${old.id}`, JSON.stringify({ ...old, ...body }))
+    else setSelId((await (await api('POST', '/api/item', JSON.stringify(body))).json()).id)
+    await reload(); say('Zugang im verschlüsselten Tresor gespeichert')
+  })
   const afterLogin = async (r: { ok: boolean; message?: string }) => {
     setMsg(r.ok ? '' : r.message || 'Anmeldung fehlgeschlagen')
     if (r.ok) { say('Bei Bitwarden angemeldet'); setCli(await call('cli')) }
@@ -230,6 +253,13 @@ function BwConnect({ add, say }: { add: (l: Loaded) => void; say: (m: string) =>
         <details open={cli.login === 'unauthenticated' || undefined}>
           <summary className="small">Bei Bitwarden anmelden (ohne Terminal)</summary>
           <div className="stack" style={{ marginTop: 10 }}>
+            {saved.length > 0 && (
+              <label style={{ margin: 0 }}>Gespeicherter Zugang
+                <select value={selId} onChange={e => pick(e.target.value)} style={{ width: '100%' }}>
+                  <option value="">– neu eingeben –</option>
+                  {saved.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+                </select></label>
+            )}
             <div className="tabs3" role="tablist" aria-label="Anmeldeart">
               {([['apikey', 'API-Schlüssel'], ['password', 'E-Mail + Passwort'], ['sso', 'SSO']] as const).map(([k, l]) => (
                 <button key={k} role="tab" aria-selected={how === k} className={how === k ? 'on' : ''} onClick={() => { setHow(k); setMsg('') }}>{l}</button>
@@ -267,6 +297,7 @@ function BwConnect({ add, say }: { add: (l: Loaded) => void; say: (m: string) =>
               {how === 'sso' && (cli.sso === 'running'
                 ? <button className="btn" disabled={busy} onClick={cancelSso}>Abbrechen</button>
                 : <button className="btn primary" disabled={busy} onClick={loginSso}>Mit SSO anmelden</button>)}
+              <button className="btn" disabled={busy || !hasCreds} onClick={saveCreds} title="Verschlüsselt in deinem Tresor speichern (ohne Master-Passwort und 2FA-Code)">{selId ? 'Zugang aktualisieren' : 'Zugang im Tresor speichern'}</button>
             </div>
           </div>
         </details>

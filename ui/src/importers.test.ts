@@ -202,3 +202,12 @@ test('Authenticator-Export: nackte Secrets werden otpauth-Links, Rundlauf bleibt
   assert.equal(toOtpLines(items).trim().split('\n').length, 2)
   assert.equal(parseImport(toOtpLines(items)).items.length, 2, 'Liste lässt sich wieder importieren')
 })
+
+test('Bitwarden-Zugänge (API-Schlüssel) werden nie exportiert', () => {
+  const mk = (o: Partial<import('./lib').Item>) => ({ id: 'i', kind: 'password', name: '', user: '', secret: '', url: '', note: '', tags: '', totp: '', fav: false, extra: {}, size: 0, stored: 0, ts: 0, ...o }) as import('./lib').Item
+  const items = [mk({ kind: 'password', name: 'Jira', user: 'u', secret: 'p' }), mk({ kind: 'bitwarden', name: 'Bitwarden (user.abc)', user: 'user.abc', secret: 'GEHEIMES-CLIENT-SECRET', extra: { method: 'apikey' } })]
+  const { data, skipped } = toBitwarden(items, {})
+  assert.equal(data.items.length, 1); assert.equal(skipped, 1)
+  const all = JSON.stringify(data) + JSON.stringify(toAuthenticator(items)) + toOtpLines(items)
+  assert.ok(!all.includes('GEHEIMES-CLIENT-SECRET') && !all.includes('user.abc'), 'kein Hinweis auf den Zugang in irgendeinem Export')
+})

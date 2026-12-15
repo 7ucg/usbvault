@@ -34,8 +34,17 @@ const KDF: (u32, u32, u32) = if cfg!(test) {
 } else {
     (131_072, 3, 2)
 };
-/// Eintragstypen: Login, Notiz, Datei, Passkey, VPN-Konfiguration, Authenticator (nur 2FA), Anwendung/Lizenz
-const KINDS: [&str; 7] = ["password", "text", "file", "passkey", "vpn", "totp", "app"];
+/// Eintragstypen: Login, Notiz, Datei, Passkey, VPN-Konfiguration, Authenticator (nur 2FA), Anwendung/Lizenz, Bitwarden-Zugang (nur API-Schlüssel/E-Mail/SSO-Kennung, nie das Master-Passwort)
+const KINDS: [&str; 8] = [
+    "password",
+    "text",
+    "file",
+    "passkey",
+    "vpn",
+    "totp",
+    "app",
+    "bitwarden",
+];
 /// Typen, deren Inhalt als verschlüsselter Blob liegt (Datei-Upload läuft separat)
 fn blob_kind(k: &str) -> bool {
     k == "text" || k == "vpn"

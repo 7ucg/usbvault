@@ -10,7 +10,7 @@ import { api, detectDevice, fmtSize, getJson, KINDS, kindMeta, quitApp, store, t
 
 type View = 'all' | 'fav' | Kind | 'audit' | 'settings' | 'import' | 'stick' | 'generator' | `tag:${string}`
 const WIDE: View[] = ['audit', 'settings', 'import', 'stick', 'generator']
-const NEW_NAME: Record<Kind, string> = { password: 'Neues Login', totp: 'Neuer Authenticator', passkey: 'Neuer Passkey', vpn: 'Neue VPN-Konfiguration', app: 'Neue Anwendung', text: 'Neue Notiz', file: '' }
+const NEW_NAME: Record<Kind, string> = { password: 'Neues Login', totp: 'Neuer Authenticator', passkey: 'Neuer Passkey', vpn: 'Neue VPN-Konfiguration', app: 'Neue Anwendung', text: 'Neue Notiz', file: '', bitwarden: 'Bitwarden-Zugang' }
 const device = detectDevice()
 
 export default function App() {
@@ -95,7 +95,7 @@ function Vault({ prefs, setPrefs, dir, drive, platform, onQuit }: { prefs: Prefs
   async function create(kind: Kind) {
     setMenu(false)
     if (kind === 'file') { fileIn.current?.click(); return }
-    const extra = kind === 'vpn' ? { protocol: 'wireguard' } : {}
+    const extra = kind === 'vpn' ? { protocol: 'wireguard' } : kind === 'bitwarden' ? { method: 'apikey' } : {}
     const made: Item = await (await api('POST', '/api/item', JSON.stringify({ kind, name: NEW_NAME[kind], extra }))).json()
     await load(); leaveWide(); setSel(made.id)
   }
