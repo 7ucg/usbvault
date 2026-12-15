@@ -96,6 +96,7 @@ struct St {
     quit: bool,
     drive: drive::Drive,
     bw_child: Option<std::process::Child>, // selbst gestartetes `bw serve`
+    bw_unlocked: Option<u16>, // Port eines von UNS entsperrten bw serve (wird wieder gesperrt)
 }
 
 fn rand_bytes<const N: usize>() -> [u8; N] {
@@ -568,16 +569,6 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
             if !bw::valid_port(r.port) || r.port == st.port {
                 return text(400, "Ungültiger Port");
             }
-            // Das Master-Passwort darf nur an einen Prozess des eigenen Benutzers gehen (nicht an ein untergeschobenes bw serve)
-            if *op != "start"
-                && !peer::listener_uids(r.port).is_empty()
-                && !peer::listener_trusted(r.port)
-            {
-                return text(
-                    403,
-                    "Auf diesem Port lauscht ein Programm eines anderen Benutzers. Es werden keine Daten gesendet.",
-                );
-            }
             let fail = |e: String| text(502, &e);
             let parse = |b: &str| serde_json::from_str::<serde_json::Value>(b).unwrap_or_default();
             return match *op {
@@ -595,8 +586,12 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                     match bw::call(r.port, "POST", "/unlock", Some(&payload)) {
                         Ok((code, b)) => {
                             let v = parse(&b); // der Sitzungsschlüssel ("raw") wird bewusst nicht weitergegeben
+                            let ok = code < 300 && v["success"] != false;
+                            if ok {
+                                st.bw_unlocked = Some(r.port);
+                            }
                             json(
-                                &serde_json::json!({ "ok": code < 300 && v["success"] != false, "message": v["message"].as_str().or(v["data"]["title"].as_str()) }),
+                                &serde_json::json!({ "ok": ok, "message": v["message"].as_str().or(v["data"]["title"].as_str()) }),
                             )
                         }
                         Err(e) => fail(e),
@@ -619,12 +614,16 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                             .cloned()
                             .unwrap_or_default())
                     };
-                    match (list("/list/object/folders"), list("/list/object/items")) {
+                    let res = match (list("/list/object/folders"), list("/list/object/items")) {
                         (Ok(folders), Ok(items)) => {
                             json(&serde_json::json!({ "folders": folders, "items": items }))
                         }
                         (Err(e), _) | (_, Err(e)) => fail(e),
+                    };
+                    if st.bw_unlocked == Some(r.port) {
+                        bw_relock(st); // nach dem Laden nicht offen lassen
                     }
+                    res
                 }
                 "start" => {
                     if st.bw_child.is_some() {
@@ -656,6 +655,7 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
             };
         }
         (Method::Post, ["api", "lock"]) => {
+            bw_relock(st);
             st.key = None;
             st.items.clear();
             st.token.clear();
@@ -822,6 +822,13 @@ fn probe(port: u16) -> Option<String> {
     j["dir"].as_str().map(String::from)
 }
 
+/// Sperrt ein von uns entsperrtes bw serve wieder (best effort), damit kein offener Tresor zurückbleibt.
+fn bw_relock(st: &mut St) {
+    if let Some(p) = st.bw_unlocked.take() {
+        let _ = bw::call(p, "POST", "/lock", None);
+    }
+}
+
 fn serve() {
     let dir = std::env::var("USBVAULT_DIR")
         .map(PathBuf::from)
@@ -869,6 +876,7 @@ fn serve() {
         quit: false,
         drive,
         bw_child: None,
+        bw_unlocked: None,
     };
     for mut rq in server.incoming_requests() {
         let r = handle(&mut st, &mut rq);
@@ -877,6 +885,7 @@ fn serve() {
             break;
         }
     }
+    bw_relock(&mut st);
     if let Some(mut c) = st.bw_child.take() {
         let _ = c.kill(); // selbst gestartetes bw serve nicht verwaist zurücklassen
     }
@@ -900,6 +909,7 @@ mod tests {
             quit: false,
             drive: drive::Drive::allow_for_tests(),
             bw_child: None,
+            bw_unlocked: None,
         }
     }
     fn tmp() -> PathBuf {

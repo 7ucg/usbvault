@@ -51,6 +51,18 @@ mod imp {
             .parse()
             .ok()
     }
+    /// UID des Prozesses auf der SERVER-Seite einer Verbindung (127.0.0.1:`server` ← Client-Port `client`), also des Gegenübers.
+    pub fn server_uid(server: u16, client: u16) -> Option<u32> {
+        rows()?.iter().find(|r| {
+            r[3] != "0A"
+                && loopback(&r[1])
+                && loopback(&r[2])
+                && port(&r[1]) == Some(server)
+                && port(&r[2]) == Some(client)
+        })?[7]
+            .parse()
+            .ok()
+    }
     /// UIDs aller Prozesse, die auf `p` lauschen (IPv4 und IPv6).
     pub fn listener_uids(p: u16) -> Vec<u32> {
         rows()
@@ -76,6 +88,9 @@ mod imp {
     pub fn listener_uids(_: u16) -> Vec<u32> {
         vec![]
     }
+    pub fn server_uid(_: u16, _: u16) -> Option<u32> {
+        None
+    }
 }
 
 pub use imp::*;
@@ -87,6 +102,25 @@ pub fn is_other_user(server: u16, client: u16) -> bool {
     match client_uid(server, client) {
         Some(c) => c != me,
         None => table_readable(),
+    }
+}
+
+/// Wartet (bis `timeout`), bis feststeht, dass das Gegenüber dieser Verbindung ein Prozess des eigenen Benutzers ist.
+/// Vor dem accept() des Servers meldet Linux den Besitzer 0, daher wird kurz gewartet. Ein fremder Benutzer wird sofort,
+/// Unklarheit nach dem Timeout abgelehnt (fail closed). Ohne Prüfmöglichkeit (andere Systeme) wird nicht geprüft (true).
+pub fn peer_is_me(server: u16, client: u16, timeout: std::time::Duration) -> bool {
+    let Some(me) = my_uid() else { return true };
+    let end = std::time::Instant::now() + timeout;
+    loop {
+        match server_uid(server, client) {
+            Some(u) if u == me => return true,
+            Some(u) if u != 0 => return false, // eindeutig ein anderer Benutzer
+            _ => {} // noch nicht angenommen (0) oder nicht auffindbar: weiter warten
+        }
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
@@ -115,6 +149,12 @@ mod tests {
         let _srv = l.accept().unwrap();
         assert!(my_uid().is_some() && table_readable());
         assert_eq!(client_uid(sp, cp), my_uid());
+        assert_eq!(server_uid(sp, cp), my_uid());
+        let ms = std::time::Duration::from_millis(150);
+        assert!(
+            peer_is_me(sp, cp, ms) && !peer_is_me(sp, 1, ms),
+            "unbekannte Verbindung wird nicht vertraut"
+        );
         assert_eq!(listener_uids(sp), vec![my_uid().unwrap()]);
         assert!(!is_other_user(sp, cp) && listener_trusted(sp));
     }

@@ -48,6 +48,11 @@ pub fn call(
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
         .map_err(|_| format!("`bw serve` ist auf Port {port} nicht erreichbar. Starte es (bw serve --port {port}) und versuche es erneut."))?;
+    // Erst den Besitzer genau dieser Verbindung prüfen, dann senden: kein Passwort an einen Prozess eines anderen Benutzers
+    let client_port = s.local_addr().map(|a| a.port()).unwrap_or(0);
+    if !crate::peer::peer_is_me(port, client_port, Duration::from_secs(2)) {
+        return Err("Der Prozess auf diesem Port gehört nicht deinem Benutzer (oder konnte nicht geprüft werden). Es werden keine Daten gesendet.".into());
+    }
     s.set_read_timeout(Some(Duration::from_secs(60))).ok();
     let payload = body.unwrap_or("");
     let req = format!(
