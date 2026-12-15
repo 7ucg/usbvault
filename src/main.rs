@@ -907,6 +907,7 @@ fn bw_data(st: &mut St) -> Result<PathBuf, String> {
             std::process::id(),
             rand_hex(8)
         ));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut b = fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
