@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>USB Vault – Start</title>
+<style>
+:root{--bg:#0a0c11;--panel:#12161e;--line:#2a3140;--fg:#e8ebf2;--mut:#8b94a8;--acc:#8b7bff;--acc2:#35d0e0;--ok:#4ade80;--warn:#fbbf24;--bad:#f87171}
+@media (prefers-color-scheme:light){:root{--bg:#f3f4f8;--panel:#fff;--line:#d5d9e4;--fg:#161a23;--mut:#667086;--acc:#5b45f0;--acc2:#0891b2;--ok:#16a34a;--warn:#d97706;--bad:#dc2626}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,'Segoe UI',sans-serif;display:grid;place-items:center;min-height:100vh;padding:16px}
+main{width:100%;max-width:560px;background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:28px}
+.mark{width:44px;height:44px;border-radius:28%;display:grid;place-items:center;background:linear-gradient(135deg,var(--acc),var(--acc2));font-size:22px}
+h1{margin:14px 0 4px;font-size:24px}p{margin:8px 0;color:var(--mut)}
+.os{display:inline-block;margin:6px 0 14px;padding:3px 12px;border-radius:999px;background:color-mix(in srgb,var(--acc) 14%,transparent);color:var(--acc);font-size:14px;font-weight:600}
+ol{padding-left:22px;margin:10px 0}li{margin:6px 0}code{background:color-mix(in srgb,var(--mut) 18%,transparent);padding:1px 6px;border-radius:6px;font-size:.92em}
+.note{margin-top:14px;padding:12px 14px;border-radius:12px;font-size:14px;border:1px solid var(--line)}
+.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 40%,transparent);background:color-mix(in srgb,var(--warn) 9%,transparent)}
+.bad{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 40%,transparent);background:color-mix(in srgb,var(--bad) 9%,transparent)}
+details{margin-top:18px;color:var(--mut)}summary{cursor:pointer}table{width:100%;border-collapse:collapse;margin-top:8px;font-size:14px}td{padding:6px 4px;border-bottom:1px solid var(--line)}
+</style>
+</head>
+<body>
+<main>
+  <div class="mark" aria-hidden="true">🔐</div>
+  <h1>USB Vault</h1>
+  <span class="os" id="os">Gerät wird erkannt …</span>
+  <div id="steps"></div>
+  <details>
+    <summary>Alle Systeme im Überblick</summary>
+    <table>
+      <tr><td><b>Windows</b></td><td>Ordner <code>usbvault</code> → <code>usbvault.exe</code></td></tr>
+      <tr><td><b>Linux</b></td><td>Ordner <code>usbvault</code> → <code>usbvault-linux.com</code></td></tr>
+      <tr><td><b>macOS</b></td><td>noch nicht verfügbar</td></tr>
+      <tr><td><b>Android / iOS</b></td><td>kann nicht vom Stick starten</td></tr>
+    </table>
+  </details>
+  <p style="font-size:13px">Alles bleibt auf dem Stick: verschlüsselt (XChaCha20-Poly1305, Argon2id). Das Programm öffnet ein Fenster im Browser unter 127.0.0.1 und sendet nichts ins Internet.</p>
+</main>
+<script>
+(function () {
+  var ua = navigator.userAgent, plat = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '';
+  var os = 'other';
+  if (/android/i.test(ua)) os = 'android';
+  else if (/iPhone|iPad|iPod/i.test(ua) || (/Mac/i.test(plat) && navigator.maxTouchPoints > 1)) os = 'ios';
+  else if (/Win/i.test(plat) || /Windows/i.test(ua)) os = 'windows';
+  else if (/Mac/i.test(plat) || /Macintosh/i.test(ua)) os = 'macos';
+  else if (/Linux|X11|CrOS/i.test(plat + ua)) os = 'linux';
+  var names = { windows: 'Windows', linux: 'Linux', macos: 'macOS', android: 'Android', ios: 'iOS / iPadOS', other: 'unbekanntes System' };
+  var html = {
+    windows: '<p>So startest du den Tresor:</p><ol><li>Öffne den Ordner <code>usbvault</code> auf dem Stick.</li><li>Doppelklick auf <code>usbvault.exe</code>.</li><li>Dein Browser öffnet sich. Gib dein Master-Passwort ein.</li></ol><div class="note warn">Bei einer SmartScreen-Warnung („Der Computer wurde durch Windows geschützt“): <b>Weitere Informationen</b> → <b>Trotzdem ausführen</b>. Das Programm ist nicht signiert.</div>',
+    linux: '<p>So startest du den Tresor:</p><ol><li>Öffne den Ordner <code>usbvault</code> auf dem Stick.</li><li>Doppelklick auf <code>usbvault-linux.com</code> (ggf. „Ausführen“ wählen).</li><li>Dein Browser öffnet sich. Gib dein Master-Passwort ein.</li></ol><div class="note warn">Passiert nichts, ist der Stick eventuell ohne Ausführrecht eingehängt. Kopiere <code>usbvault-linux.com</code> dann auf die Festplatte und starte sie dort mit <code>USBVAULT_DIR=/Pfad/zum/Stick/usbvault/vault</code>.</div>',
+    macos: '<div class="note warn"><b>Für macOS gibt es auf diesem Stick noch kein Programm.</b> Dein Tresor ist trotzdem sicher; öffne ihn an einem Windows- oder Linux-Rechner. Für macOS muss das Programm erst dort gebaut werden (Anleitung im Projekt).</div>',
+    android: '<div class="note bad"><b>Auf Android kann der Tresor nicht von einem Stick gestartet werden.</b> Android erlaubt keine Programme von USB-Speichern. Die Daten sind verschlüsselt und hier nicht lesbar.</div><p>Tipp: Exportiere am Computer vorher eine Bitwarden-Datei (Import &amp; Export im Tresor) und lösche sie nach dem Import wieder.</p>',
+    ios: '<div class="note bad"><b>Auf iPhone/iPad kann der Tresor nicht von einem Stick gestartet werden.</b> iOS erlaubt keine Programme von USB-Speichern. Die Daten sind verschlüsselt und hier nicht lesbar.</div><p>Tipp: Exportiere am Computer vorher eine Bitwarden-Datei (Import &amp; Export im Tresor) und lösche sie nach dem Import wieder.</p>',
+    other: '<p>Dieses System wurde nicht erkannt. Starte auf Windows <code>usbvault/usbvault.exe</code>, auf Linux <code>usbvault/usbvault-linux.com</code>.</p>'
+  };
+  document.getElementById('os').textContent = 'Erkannt: ' + names[os];
+  document.getElementById('steps').innerHTML = html[os];
+})();
+</script>
+</body>
+</html>

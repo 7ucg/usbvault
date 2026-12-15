@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import Icon from './Icon'
 import { Meter } from './Screens'
-import { api, ext, fmtSize, genPassword, tagsOf, totpCode, type Item } from './lib'
+import { api, ext, fmtSize, genPassword, kindMeta, tagsOf, totpCode, type Item } from './lib'
 
 interface Props {
   item: Item
@@ -12,21 +12,43 @@ interface Props {
   onBack: () => void
 }
 
+/** Eingabefeld mit Beschriftung, optional verdeckt (Geheimnis) und Kopieren-Knopf. */
+function Field({ label, value, onChange, copy, what, secret, mono, placeholder, open }: {
+  label: string; value: string; onChange: (v: string) => void; copy?: (v: string, w: string) => void; what?: string
+  secret?: boolean; mono?: boolean; placeholder?: string; open?: string
+}) {
+  const [show, setShow] = useState(false)
+  return (
+    <label>{label}
+      <span className="inline">
+        <input className={mono || secret ? 'mono' : ''} type={secret && !show ? 'password' : 'text'} value={value} placeholder={placeholder}
+          onChange={e => onChange(e.target.value)} autoComplete="off" spellCheck={false} />
+        {secret && <button type="button" className="btn icon" onClick={() => setShow(s => !s)} aria-label={show ? 'Verbergen' : 'Anzeigen'}><Icon n={show ? 'eyeoff' : 'eye'} /></button>}
+        {copy && <button type="button" className="btn icon" onClick={() => copy(value, what ?? label)} aria-label={`${label} kopieren`}><Icon n="copy" /></button>}
+        {open && /^https?:\/\//.test(open) && <a className="btn icon" href={open} target="_blank" rel="noreferrer noopener" aria-label="Öffnen"><Icon n="ext" /></a>}
+      </span>
+    </label>
+  )
+}
+
 export default function Detail({ item, reload, say, copy, onGone, onBack }: Props) {
   const [f, setF] = useState(item)
   const [text, setText] = useState<string | null>(null)
   const [orig, setOrig] = useState('')
-  const [show, setShow] = useState(false)
   const [len, setLen] = useState(22)
   const [sym, setSym] = useState(true)
   const set = <K extends keyof Item>(k: K, v: Item[K]) => setF(p => ({ ...p, [k]: v }))
+  const ex = (k: string) => f.extra?.[k] ?? ''
+  const setEx = (k: string, v: string) => setF(p => ({ ...p, extra: { ...p.extra, [k]: v } }))
+  const meta = kindMeta(item.kind)
   const src = `/api/blob/${item.id}`
 
   useEffect(() => {
-    if (item.kind === 'text') api('GET', src).then(r => r.text()).then(t => { setText(t); setOrig(t) })
-  }, [item.kind, src])
+    if (meta.blob) api('GET', src).then(r => r.text()).then(t => { setText(t); setOrig(t) })
+  }, [meta.blob, src])
 
-  const dirty = (['name', 'user', 'secret', 'url', 'note', 'tags', 'totp'] as const).some(k => f[k] !== item[k]) || (text !== null && text !== orig)
+  const dirty = (['name', 'user', 'secret', 'url', 'note', 'tags', 'totp'] as const).some(k => f[k] !== item[k])
+    || JSON.stringify(f.extra ?? {}) !== JSON.stringify(item.extra ?? {}) || (text !== null && text !== orig)
 
   async function save(patch: Partial<Item> = {}) {
     await api('PUT', `/api/item/${item.id}`, JSON.stringify({ ...f, ...patch }))
@@ -37,46 +59,86 @@ export default function Detail({ item, reload, say, copy, onGone, onBack }: Prop
     if (!confirm(`„${item.name}“ endgültig löschen?`)) return
     await api('DELETE', `/api/item/${item.id}`); onGone(); await reload()
   }
-  async function download() {
-    const b = await (await api('GET', src)).blob()
-    const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = item.name; a.click()
+  function download(blob: Blob, name: string) {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click()
     setTimeout(() => URL.revokeObjectURL(a.href), 5000)
   }
   const toggleFav = async () => { set('fav', !f.fav); await save({ fav: !f.fav }) }
-  const meta = item.kind === 'password' ? 'Passwort' : item.kind === 'text' ? 'Text' : `Datei · ${fmtSize(item.size)}${item.stored && item.stored < item.size ? ` (auf dem Stick ${fmtSize(item.stored)})` : ''}`
+  const vpnExt = ex('protocol') === 'openvpn' ? '.ovpn' : '.conf'
+
+  const sub = item.kind === 'file' ? `Datei · ${fmtSize(item.size)}${item.stored && item.stored < item.size ? ` (auf dem Stick ${fmtSize(item.stored)})` : ''}` : meta.label
+  const hasPw = item.kind === 'password'
 
   return (
     <div className="detail">
       <header className="dhead">
         <button className="btn icon back" onClick={onBack} aria-label="Zurück"><Icon n="back" /></button>
-        <span className={`ico k-${item.kind}`}><Icon n={item.kind === 'password' ? 'key' : item.kind === 'text' ? 'note' : 'file'} /></span>
-        <div className="grow"><h2>{item.name}</h2><small className="mut">{meta} · {new Date(item.ts * 1000).toLocaleDateString('de-DE')}</small></div>
+        <span className={`ico k-${item.kind}`}><Icon n={meta.icon} /></span>
+        <div className="grow"><h2>{item.name}</h2><small className="mut">{sub} · {new Date(item.ts * 1000).toLocaleDateString('de-DE')}</small></div>
         <button className={`btn icon ${f.fav ? 'on' : ''}`} onClick={toggleFav} aria-label="Favorit" aria-pressed={f.fav}><Icon n="star" fill={f.fav} /></button>
       </header>
 
       <label>Name<input value={f.name} onChange={e => set('name', e.target.value)} /></label>
 
-      {item.kind === 'password' && <>
-        <label>Benutzer
-          <span className="inline"><input value={f.user} onChange={e => set('user', e.target.value)} />
-            <button className="btn icon" onClick={() => copy(f.user, 'Benutzer')} aria-label="Benutzer kopieren"><Icon n="copy" /></button></span></label>
-        <label>Passwort
-          <span className="inline">
-            <input className="mono" type={show ? 'text' : 'password'} value={f.secret} onChange={e => set('secret', e.target.value)} autoComplete="off" />
-            <button className="btn icon" onClick={() => setShow(s => !s)} aria-label={show ? 'Verbergen' : 'Anzeigen'}><Icon n={show ? 'eyeoff' : 'eye'} /></button>
-            <button className="btn icon" onClick={() => copy(f.secret, 'Passwort')} aria-label="Passwort kopieren"><Icon n="copy" /></button>
-          </span></label>
-        <Meter pw={f.secret} />
-        <div className="gen">
-          <button className="btn" onClick={() => { set('secret', genPassword(len, sym)); setShow(true) }}><Icon n="refresh" s={16} /> Generieren</button>
-          <select value={len} onChange={e => setLen(+e.target.value)} aria-label="Länge">{[14, 18, 22, 32, 48].map(n => <option key={n} value={n}>{n} Zeichen</option>)}</select>
-          <label className="check"><input type="checkbox" checked={sym} onChange={e => setSym(e.target.checked)} /> Sonderzeichen</label>
-        </div>
-        <label>Website
-          <span className="inline"><input value={f.url} onChange={e => set('url', e.target.value)} placeholder="https://…" />
-            {/^https?:\/\//.test(f.url) && <a className="btn icon" href={f.url} target="_blank" rel="noreferrer noopener" aria-label="Öffnen"><Icon n="ext" /></a>}</span></label>
+      {(hasPw || item.kind === 'app') && <>
+        <Field label={item.kind === 'app' ? 'Konto / E-Mail' : 'Benutzer'} value={f.user} onChange={v => set('user', v)} copy={copy} what="Benutzer" />
+        <Field label={item.kind === 'app' ? 'Lizenzschlüssel / Passwort' : 'Passwort'} value={f.secret} onChange={v => set('secret', v)} copy={copy} what="Passwort" secret />
+        {hasPw && <Meter pw={f.secret} />}
+        {hasPw && (
+          <div className="gen">
+            <button className="btn" onClick={() => set('secret', genPassword(len, sym))}><Icon n="refresh" s={16} /> Generieren</button>
+            <select value={len} onChange={e => setLen(+e.target.value)} aria-label="Länge">{[14, 18, 22, 32, 48].map(n => <option key={n} value={n}>{n} Zeichen</option>)}</select>
+            <label className="check"><input type="checkbox" checked={sym} onChange={e => setSym(e.target.checked)} /> Sonderzeichen</label>
+          </div>
+        )}
+        {item.kind === 'app' && <div className="grid2">
+          <label>Hersteller<input value={ex('vendor')} onChange={e => setEx('vendor', e.target.value)} /></label>
+          <label>Version<input value={ex('version')} onChange={e => setEx('version', e.target.value)} /></label>
+        </div>}
+        <Field label="Website" value={f.url} onChange={v => set('url', v)} placeholder="https://…" open={f.url} />
         <Totp secret={f.totp} onChange={v => set('totp', v)} copy={copy} />
         <label>Notiz<textarea rows={4} value={f.note} onChange={e => set('note', e.target.value)} /></label>
+      </>}
+
+      {item.kind === 'totp' && <>
+        <Field label="Konto / E-Mail" value={f.user} onChange={v => set('user', v)} copy={copy} what="Konto" />
+        <Field label="Dienst / Website" value={f.url} onChange={v => set('url', v)} placeholder="https://…" open={f.url} />
+        <Totp secret={f.totp} onChange={v => set('totp', v)} copy={copy} big />
+        <label>Notiz<textarea rows={3} value={f.note} onChange={e => set('note', e.target.value)} /></label>
+      </>}
+
+      {item.kind === 'passkey' && <>
+        <div className="notice"><Icon n="warn" s={16} /><span>Hier werden Passkeys <b>gesichert</b>, nicht benutzt: Zum Anmelden braucht der Dienst weiterhin dein Gerät oder deinen Passwortmanager. Über <b>Importieren &amp; Exportieren</b> tauschst du sie mit Bitwarden aus.</span></div>
+        <Field label="Website" value={f.url} onChange={v => set('url', v)} placeholder="https://…" open={f.url} />
+        <div className="grid2">
+          <Field label="Domain (rpId)" value={ex('rp_id')} onChange={v => setEx('rp_id', v)} copy={copy} what="Domain" />
+          <Field label="Benutzername" value={f.user} onChange={v => set('user', v)} copy={copy} what="Benutzername" />
+        </div>
+        <Field label="Anzeigename" value={ex('user_display_name')} onChange={v => setEx('user_display_name', v)} />
+        <Field label="Credential-ID" value={ex('credential_id')} onChange={v => setEx('credential_id', v)} copy={copy} what="Credential-ID" mono />
+        <Field label="User-Handle" value={ex('user_handle')} onChange={v => setEx('user_handle', v)} copy={copy} what="User-Handle" mono />
+        <Field label="Privater Schlüssel (PKCS#8, Base64)" value={ex('private_key')} onChange={v => setEx('private_key', v)} copy={copy} what="Schlüssel" secret />
+        <div className="grid2">
+          <Field label="Zähler" value={ex('counter')} onChange={v => setEx('counter', v)} />
+          <Field label="Erstellt" value={ex('created')} onChange={v => setEx('created', v)} />
+        </div>
+        <label>Notiz<textarea rows={3} value={f.note} onChange={e => set('note', e.target.value)} /></label>
+      </>}
+
+      {item.kind === 'vpn' && <>
+        <div className="grid2">
+          <label>Protokoll
+            <select value={ex('protocol') || 'other'} onChange={e => setEx('protocol', e.target.value)}>
+              <option value="wireguard">WireGuard</option><option value="openvpn">OpenVPN</option><option value="other">Andere</option>
+            </select></label>
+          <Field label="Server / Endpoint" value={f.url} onChange={v => set('url', v)} copy={copy} what="Server" />
+        </div>
+        <div className="grid2">
+          <Field label="Benutzer (falls nötig)" value={f.user} onChange={v => set('user', v)} copy={copy} what="Benutzer" />
+          <Field label="Passwort (falls nötig)" value={f.secret} onChange={v => set('secret', v)} copy={copy} what="Passwort" secret />
+        </div>
+        <label>Konfiguration<textarea className="big mono" value={text ?? ''} onChange={e => setText(e.target.value)} disabled={text === null} spellCheck={false} /></label>
+        <label>Notiz<textarea rows={2} value={f.note} onChange={e => set('note', e.target.value)} /></label>
       </>}
 
       {item.kind === 'text' && <label>Inhalt<textarea className="big mono" value={text ?? ''} onChange={e => setText(e.target.value)} disabled={text === null} /></label>}
@@ -86,9 +148,10 @@ export default function Detail({ item, reload, say, copy, onGone, onBack }: Prop
       {tagsOf(f.tags).length > 0 && <div className="chips">{tagsOf(f.tags).map(t => <span key={t} className="chip">{t}</span>)}</div>}
 
       <div className="actions">
-        <button className="btn primary" disabled={!dirty} onClick={() => save()}>{item.kind === 'file' ? 'Speichern' : 'Speichern'}</button>
-        {item.kind === 'file' && <button className="btn" onClick={download}><Icon n="download" s={16} /> Herunterladen</button>}
-        {item.kind === 'text' && <button className="btn" onClick={() => copy(text ?? '', 'Text')}><Icon n="copy" s={16} /> Text kopieren</button>}
+        <button className="btn primary" disabled={!dirty} onClick={() => save()}>Speichern</button>
+        {item.kind === 'file' && <button className="btn" onClick={async () => download(await (await api('GET', src)).blob(), item.name)}><Icon n="download" s={16} /> Herunterladen</button>}
+        {item.kind === 'vpn' && <button className="btn" onClick={() => download(new Blob([text ?? ''], { type: 'text/plain' }), item.name.replace(/\.[^.]+$/, '') + vpnExt)}><Icon n="download" s={16} /> Als Datei speichern</button>}
+        {(item.kind === 'text' || item.kind === 'vpn') && <button className="btn" onClick={() => copy(text ?? '', item.kind === 'vpn' ? 'Konfiguration' : 'Text')}><Icon n="copy" s={16} /> Kopieren</button>}
         <span className="grow" />
         <button className="btn danger" onClick={del}><Icon n="trash" s={16} /> Löschen</button>
       </div>
@@ -96,7 +159,7 @@ export default function Detail({ item, reload, say, copy, onGone, onBack }: Prop
   )
 }
 
-function Totp({ secret, onChange, copy }: { secret: string; onChange: (v: string) => void; copy: (v: string, w: string) => void }) {
+function Totp({ secret, onChange, copy, big }: { secret: string; onChange: (v: string) => void; copy: (v: string, w: string) => void; big?: boolean }) {
   const [code, setCode] = useState<string | null>(null)
   const [left, setLeft] = useState(30)
   useEffect(() => {
@@ -113,7 +176,7 @@ function Totp({ secret, onChange, copy }: { secret: string; onChange: (v: string
     <label>2FA-Secret (Base32 oder otpauth://-Link)
       <input className="mono" value={secret} onChange={e => onChange(e.target.value)} placeholder="JBSWY3DPEHPK3PXP" autoComplete="off" spellCheck={false} />
       {code && (
-        <button type="button" className="totp" onClick={() => copy(code, '2FA-Code')} aria-label="2FA-Code kopieren">
+        <button type="button" className={`totp ${big ? 'big' : ''}`} onClick={() => copy(code, '2FA-Code')} aria-label="2FA-Code kopieren">
           <span className="code">{code.slice(0, 3)} {code.slice(3)}</span>
           <span className="timer"><i style={{ width: `${(left / 30) * 100}%`, background: left <= 5 ? 'var(--bad)' : 'var(--acc)' }} /></span>
           <small>{left}s</small>

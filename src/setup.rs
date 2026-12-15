@@ -198,8 +198,11 @@ pub fn format_install(dev: &str, dry: bool) -> Result<Vec<String>, String> {
         "usbvault-linux.com",
         fs::read(&me).map_err(|e| e.to_string())?,
     )];
-    if let Ok(exe) = fs::read(me.with_file_name("usbvault.exe")) {
-        payload.push(("usbvault.exe", exe));
+    // Programme für andere Systeme, falls neben diesem Programm vorhanden (macOS-Dateien entstehen nur per CI-Build)
+    for name in ["usbvault.exe", "usbvault-macos-arm64", "usbvault-macos-x64"] {
+        if let Ok(bytes) = fs::read(me.with_file_name(name)) {
+            payload.push((name, bytes));
+        }
     }
 
     let mut log = vec![];
@@ -236,12 +239,21 @@ pub fn format_install(dev: &str, dry: bool) -> Result<Vec<String>, String> {
         )
     };
     let target = mnt.join("usbvault");
-    log.push(format!("Programm nach {} kopieren", target.display()));
+    log.push(format!(
+        "Programm und START-HIER.html nach {} kopieren",
+        mnt.display()
+    ));
     if !dry {
         fs::create_dir_all(&target).map_err(|e| e.to_string())?;
         for (name, bytes) in &payload {
             fs::write(target.join(name), bytes).map_err(|e| e.to_string())?;
         }
+        // Startseite im Wurzelordner des Sticks: erkennt das Betriebssystem und zeigt die passenden Schritte
+        fs::write(
+            mnt.join("START-HIER.html"),
+            include_str!("../assets/START-HIER.html"),
+        )
+        .map_err(|e| e.to_string())?;
         let _ = Command::new("sync").status();
     }
     log.push(format!("Fertig: {}", target.display()));

@@ -159,6 +159,28 @@ tr.dim { opacity: .45; }
 .chip.bad-chip { background: color-mix(in srgb, var(--bad) 14%, transparent); color: var(--bad); }
 h3.bad { color: var(--bad); } details summary { cursor: pointer; }
 
+/* ---------- Neu-Menü, Generator, Gerät ---------- */
+.menuwrap { position: relative; flex: 1; display: flex; }
+.menuwrap > .btn { flex: 1; }
+.menu { position: absolute; z-index: 25; top: calc(100% + 6px); left: 0; right: 0; background: var(--panel); border: 1px solid var(--line2); border-radius: var(--r2); box-shadow: var(--shadow); padding: 6px; display: grid; gap: 2px; }
+.menu button { display: flex; align-items: center; gap: 10px; font: inherit; color: var(--fg); background: none; border: 0; padding: 9px 10px; border-radius: 8px; cursor: pointer; text-align: left; }
+.menu button:hover { background: var(--acc-soft); color: var(--acc); }
+.tabs3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; background: var(--panel2); padding: 4px; border-radius: var(--r2); }
+.tabs3 button { font: inherit; color: var(--mut); background: none; border: 0; padding: 8px; border-radius: 8px; cursor: pointer; }
+.tabs3 button.on { background: var(--panel); color: var(--acc); font-weight: 600; box-shadow: 0 1px 4px rgba(0,0,0,.2); }
+.genout { font-size: 22px; line-height: 1.4; padding: 16px; border-radius: var(--r2); background: var(--panel2); border: 1px solid var(--line2); word-break: break-all; user-select: all; }
+input[type=range] { padding: 0; accent-color: var(--acc); }
+.totp.big .code { font-size: 34px; }
+.ico.k-totp { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.ico.k-passkey { color: #f472b6; background: color-mix(in srgb, #f472b6 14%, transparent); }
+.ico.k-vpn { color: #60a5fa; background: color-mix(in srgb, #60a5fa 14%, transparent); }
+.ico.k-app { color: #c084fc; background: color-mix(in srgb, #c084fc 14%, transparent); }
+/* Touch-Geräte (Android/iOS/Tablets): größere Tippflächen */
+@media (pointer: coarse) {
+  .btn, .nav, .li, .menu button, input, select, textarea { min-height: 44px; }
+  .btn.icon { min-width: 44px; }
+}
+
 /* ---------- Overlays ---------- */
 .drop { position: fixed; inset: 0; z-index: 30; display: flex; align-items: center; justify-content: center; gap: 12px; font-size: 22px; font-weight: 650; pointer-events: none;
   background: color-mix(in srgb, var(--bg) 70%, transparent); backdrop-filter: blur(4px); border: 3px dashed var(--acc); color: var(--acc); }

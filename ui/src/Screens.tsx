@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import Icon from './Icon'
 import StickSetup from './StickSetup'
-import { api, fmtSize, getJson, strength, type Info, type Item } from './lib'
+import { api, fmtSize, getJson, strength, type Device, type Info, type Item } from './lib'
 
 export interface Prefs { theme: 'auto' | 'dark' | 'light'; idle: number; clip: number }
 
@@ -22,6 +22,7 @@ export function Meter({ pw }: { pw: string }) {
 type Mode = 'login' | 'create' | 'recover'
 
 export interface DriveInfo { ok: boolean; kind: string; device: string }
+export interface Platform { os: string; arch: string }
 
 export function Auth({ exists, legacy, dir, drive, onDone, onQuit }: { exists: boolean; legacy: boolean; dir: string; drive: DriveInfo; onDone: () => void; onQuit: () => void }) {
   const [stick, setStick] = useState(false)
@@ -122,7 +123,7 @@ function RecoveryKey({ rk, onDone }: { rk: string; onDone: () => void }) {
   )
 }
 
-export function Settings({ prefs, setPrefs, say, dir, drive }: { prefs: Prefs; setPrefs: (p: Prefs) => void; say: (m: string) => void; dir: string; drive: DriveInfo }) {
+export function Settings({ prefs, setPrefs, say, dir, drive, platform, device }: { prefs: Prefs; setPrefs: (p: Prefs) => void; say: (m: string) => void; dir: string; drive: DriveInfo; platform: Platform; device: Device }) {
   const [info, setInfo] = useState<Info | null>(null)
   const [old, setOld] = useState(''); const [nw, setNw] = useState(''); const [nw2, setNw2] = useState(''); const [err, setErr] = useState('')
   useEffect(() => { getJson<Info>('/api/info').then(setInfo) }, [])
@@ -148,6 +149,14 @@ export function Settings({ prefs, setPrefs, say, dir, drive }: { prefs: Prefs; s
           <dt>Dateien</dt><dd>{info ? `${fmtSize(info.orig)} → ${fmtSize(info.stored)} auf dem Stick${saved ? ` (−${saved} %)` : ''}` : '…'}</dd>
         </dl>
         <p className="mut small">Quantenresistent: Es kommen nur symmetrische 256-Bit-Verfahren zum Einsatz. Ein Quantenrechner (Grover) halbiert deren Sicherheit nur auf 128 Bit, RSA/ECC gibt es hier nicht. Der Datenverkehr läuft ausschließlich über 127.0.0.1 und verlässt dieses Gerät nie.</p>
+      </section>
+      <section className="card">
+        <h3><Icon n="globe" s={16} /> Geräte &amp; Plattformen</h3>
+        <dl>
+          <dt>Dieses Gerät</dt><dd>{device.label}{device.mobile ? ' (Mobilgerät)' : ''}</dd>
+          <dt>Programm läuft auf</dt><dd>{platform.os} · {platform.arch}</dd>
+        </dl>
+        <p className="mut small">Auf dem Stick liegen Programme für <b>Windows</b> (<code>usbvault.exe</code>) und <b>Linux</b> (<code>usbvault-linux.com</code>). <b>macOS</b> ist noch nicht gebaut. Auf <b>Android</b> und <b>iOS</b> kann ein Programm nicht von einem Stick starten, dort lässt sich der Tresor nur über Bitwarden-Export/-Import mitnehmen. Die Oberfläche passt Wortwahl, Tastenkürzel und Bedienung an das jeweilige Gerät an ({device.mod}-Taste, {device.files}).</p>
       </section>
       <section className="card">
         <h3><Icon n="key" s={16} /> Master-Passwort ändern</h3>

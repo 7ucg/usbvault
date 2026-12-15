@@ -1,7 +1,7 @@
-export type Kind = 'password' | 'text' | 'file'
+export type Kind = 'password' | 'text' | 'file' | 'passkey' | 'vpn' | 'totp' | 'app'
 export interface Item {
   id: string; kind: Kind; name: string; user: string; secret: string; url: string
-  note: string; tags: string; totp: string; fav: boolean; size: number; stored: number; ts: number
+  note: string; tags: string; totp: string; fav: boolean; extra: Record<string, string>; size: number; stored: number; ts: number
 }
 export interface Info { cipher: string; kdf: string | null; items: number; orig: number; stored: number }
 
@@ -24,15 +24,17 @@ export const store = {
   set(k: string, v: unknown) { try { localStorage.setItem('uv.' + k, JSON.stringify(v)) } catch { /* ignorieren */ } },
 }
 
-export function genPassword(len = 22, symbols = true) {
-  const set = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789' + (symbols ? '!@#$%^&*-_=+?' : '')
-  const max = 256 - (256 % set.length) // Rejection-Sampling, kein Modulo-Bias
+/** Zufallszeichen aus `set` (Rejection-Sampling, kein Modulo-Bias). */
+export function genFrom(set: string, len: number) {
+  const chars = [...set]
+  const max = 256 - (256 % chars.length)
   let out = ''
   while (out.length < len) {
-    for (const b of crypto.getRandomValues(new Uint8Array(len * 2))) if (b < max && out.length < len) out += set[b % set.length]
+    for (const b of crypto.getRandomValues(new Uint8Array(len * 2))) if (b < max && out.length < len) out += chars[b % chars.length]
   }
   return out
 }
+export const genPassword = (len = 22, symbols = true) => genFrom('abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789' + (symbols ? '!@#$%^&*-_=+?' : ''), len)
 
 export function strength(p: string) {
   if (!p) return { score: 0, label: '—', color: 'var(--line)' }
@@ -67,3 +69,33 @@ export async function totpCode(input: string): Promise<string | null> {
 }
 
 export async function quitApp() { await fetch('/api/quit', { method: 'POST', headers: { 'X-Usbvault': '1' } }).catch(() => {}) }
+
+// ---- Eintragstypen: Beschriftung, Icon, ob der Inhalt als Text-Blob liegt ----
+export const KINDS: { kind: Kind; label: string; plural: string; icon: string; blob?: boolean }[] = [
+  { kind: 'password', label: 'Login', plural: 'Logins', icon: 'key' },
+  { kind: 'totp', label: 'Authenticator', plural: 'Authenticator', icon: 'clock' },
+  { kind: 'passkey', label: 'Passkey', plural: 'Passkeys', icon: 'passkey' },
+  { kind: 'vpn', label: 'VPN', plural: 'VPN', icon: 'globe', blob: true },
+  { kind: 'app', label: 'Anwendung', plural: 'Anwendungen', icon: 'box' },
+  { kind: 'text', label: 'Notiz', plural: 'Notizen', icon: 'note', blob: true },
+  { kind: 'file', label: 'Datei', plural: 'Dateien', icon: 'file' },
+]
+export const kindMeta = (k: Kind) => KINDS.find(x => x.kind === k)!
+
+// ---- Gerät/Betriebssystem, auf dem der Browser läuft (passt Wortwahl und Bedienung an) ----
+export type Os = 'windows' | 'linux' | 'macos' | 'android' | 'ios' | 'other'
+export interface Device { os: Os; mobile: boolean; label: string; mod: string; files: string }
+export function detectDevice(): Device {
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string; mobile?: boolean } }
+  const ua = nav.userAgent
+  const plat = nav.userAgentData?.platform ?? nav.platform ?? ''
+  let os: Os = 'other'
+  if (/android/i.test(ua)) os = 'android'
+  else if (/iPhone|iPad|iPod/i.test(ua) || (/Mac/i.test(plat) && nav.maxTouchPoints > 1)) os = 'ios' // iPadOS tarnt sich als Mac
+  else if (/Win/i.test(plat) || /Windows/i.test(ua)) os = 'windows'
+  else if (/Mac/i.test(plat) || /Macintosh/i.test(ua)) os = 'macos'
+  else if (/Linux|X11|CrOS/i.test(plat + ua)) os = 'linux'
+  const label = { windows: 'Windows', linux: 'Linux', macos: 'macOS', android: 'Android', ios: 'iOS / iPadOS', other: 'unbekannt' }[os]
+  const mobile = os === 'android' || os === 'ios'
+  return { os, mobile, label, mod: os === 'macos' || os === 'ios' ? '⌘' : 'Strg', files: { windows: 'Explorer', macos: 'Finder', linux: 'Dateimanager', android: 'Dateien-App', ios: 'Dateien-App', other: 'Dateimanager' }[os] }
+}

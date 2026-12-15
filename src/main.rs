@@ -33,6 +33,12 @@ const KDF: (u32, u32, u32) = if cfg!(test) {
 } else {
     (131_072, 3, 2)
 };
+/// Eintragstypen: Login, Notiz, Datei, Passkey, VPN-Konfiguration, Authenticator (nur 2FA), Anwendung/Lizenz
+const KINDS: [&str; 7] = ["password", "text", "file", "passkey", "vpn", "totp", "app"];
+/// Typen, deren Inhalt als verschlüsselter Blob liegt (Datei-Upload läuft separat)
+fn blob_kind(k: &str) -> bool {
+    k == "text" || k == "vpn"
+}
 const MAX_SMALL: usize = 64 * 1024; // Passwort/JSON
 const MAX_BULK: usize = 32 << 20; // Massen-Import (JSON-Liste)
 const MAX_BLOB: usize = 1 << 30; // shortcut: 1 GiB pro Datei, da komplett im RAM; bei Bedarf Streaming einbauen
@@ -41,7 +47,7 @@ const MAX_BLOB: usize = 1 << 30; // shortcut: 1 GiB pro Datei, da komplett im RA
 struct Item {
     #[serde(default)]
     id: String,
-    kind: String, // "password" | "text" | "file"
+    kind: String, // siehe KINDS
     name: String,
     #[serde(default)]
     user: String,
@@ -57,6 +63,9 @@ struct Item {
     totp: String, // Base32-Secret für 2FA-Codes
     #[serde(default)]
     fav: bool,
+    /// Typabhängige Zusatzfelder (Passkey: rp_id, credential_id, user_handle, private_key, counter; Anwendung: vendor, version …)
+    #[serde(default)]
+    extra: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     size: u64, // Originalgröße
     #[serde(default)]
@@ -458,6 +467,7 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                 "dir": st.dir.display().to_string(),
                 "port": st.port,
                 "drive": st.drive,
+                "platform": { "os": std::env::consts::OS, "arch": std::env::consts::ARCH },
             }));
         }
         (Method::Post, ["api", "unlock"]) => {
@@ -584,11 +594,11 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
             let mut made = Vec::new();
             for b in list {
                 let mut it = b.item;
-                if !["password", "text", "file"].contains(&it.kind.as_str()) || it.kind == "file" {
+                if !KINDS.contains(&it.kind.as_str()) || it.kind == "file" {
                     continue; // Dateien nur über den normalen Upload
                 }
                 (it.id, it.size, it.stored, it.ts) = (rand_hex(8), 0, 0, ts);
-                if let (Some(c), "text") = (b.content, it.kind.as_str()) {
+                if let (Some(c), true) = (b.content, blob_kind(&it.kind)) {
                     let sealed = seal(&key, &it.id, &pack(&it.name, c.as_bytes()));
                     atomic_write(&st.dir.join(format!("{}.bin", it.id)), &sealed)
                         .expect("blob schreiben");
@@ -604,7 +614,7 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
             let Ok(mut it) = serde_json::from_slice::<Item>(&body(rq)) else {
                 return text(400, "json");
             };
-            if !["password", "text", "file"].contains(&it.kind.as_str()) {
+            if !KINDS.contains(&it.kind.as_str()) {
                 return text(400, "kind");
             }
             it.id = rand_hex(8);
@@ -626,9 +636,9 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                 return text(404, "nf");
             };
             (
-                it.name, it.user, it.secret, it.url, it.note, it.tags, it.totp, it.fav,
+                it.name, it.user, it.secret, it.url, it.note, it.tags, it.totp, it.fav, it.extra,
             ) = (
-                n.name, n.user, n.secret, n.url, n.note, n.tags, n.totp, n.fav,
+                n.name, n.user, n.secret, n.url, n.note, n.tags, n.totp, n.fav, n.extra,
             );
             let out = it.clone();
             st.save_index();

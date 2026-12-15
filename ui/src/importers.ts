@@ -3,9 +3,10 @@
 // Proton Pass, Dashlane sowie beliebige CSV-/JSON-Listen mit gängigen Spaltennamen.
 
 export interface Imp {
-  kind: 'password' | 'text'
+  kind: 'password' | 'text' | 'passkey' | 'vpn' | 'totp'
   name: string; user: string; secret: string; url: string; note: string; tags: string; totp: string; fav: boolean
-  content?: string // Inhalt bei Notizen (kind 'text')
+  content?: string // Inhalt bei Notizen und VPN-Konfigurationen (Text-Blob)
+  extra?: Record<string, string> // typabhängige Zusatzfelder (Passkey, VPN)
 }
 export interface Parsed { source: string; items: Imp[]; warnings: string[] }
 
@@ -73,6 +74,8 @@ export function fromRows(rows: string[][], source?: string): Parsed {
   const c = Object.fromEntries(Object.entries(SYN).map(([k, v]) => [k, col(v)])) as Record<keyof typeof SYN, number>
   const mail = col(['email', 'e-mail'])
   const warnings: string[] = []
+  if ([c.name, c.url, c.user, c.pass, c.note, c.totp, mail].every(i => i < 0))
+    return { source: source ?? 'unbekanntes Format', items: [], warnings: ['Keine bekannten Spalten erkannt. Spalten: ' + head.join(', ')] }
   if (c.pass < 0 && c.note < 0) warnings.push('Keine Passwort-Spalte erkannt. Spalten: ' + head.join(', '))
   const items: Imp[] = []
   for (const r of rows.slice(1)) {
@@ -82,7 +85,8 @@ export function fromRows(rows: string[][], source?: string): Parsed {
     const user = g(c.user) || g(mail)
     // Notizen: ausdrücklicher Typ, LastPass-Secure-Note oder Zeile nur mit Notiztext
     const isNote = (type && type !== 'login' && type !== 'password') || url === 'http://sn' || (!g(c.pass) && !user && !url && note)
-    if (isNote) items.push(mk({ ...base, kind: 'text', url: url === 'http://sn' ? '' : url, content: note }))
+    if (!isNote && !g(c.pass) && !user && base.totp) items.push(mk({ ...base, kind: 'totp', note }))
+    else if (isNote) items.push(mk({ ...base, kind: 'text', url: url === 'http://sn' ? '' : url, content: note }))
     else items.push(mk({ ...base, user, secret: g(c.pass), note }))
   }
   return { source: source ?? sourceOf(head), items, warnings }
@@ -102,10 +106,23 @@ function fromBitwarden(j: any): Parsed {
     if (it.type === 1) {
       const l = it.login ?? {}
       const uris: string[] = (l.uris ?? []).map((u: any) => u.uri).filter(Boolean)
-      items.push(mk({ ...common, user: l.username ?? '', secret: l.password ?? '', totp: l.totp ?? '', url: uris[0] ?? '',
-        note: [it.notes, ...uris.slice(1).map(u => 'URL: ' + u), ...extra].filter(Boolean).join('\n') }))
+      const note = [it.notes, ...uris.slice(1).map(u => 'URL: ' + u), ...extra].filter(Boolean).join('\n')
+      const passkeys: any[] = l.fido2Credentials ?? []
+      const hasLogin = passkeys.length ? !!(l.password || l.totp) : true
+      // Login-Eintrag; war er nur ein Passkey-Träger ohne eigene Zugangsdaten, entfällt er
+      if (hasLogin || !passkeys.length) {
+        const totpOnly = !l.password && !l.username && l.totp
+        items.push(mk({ ...common, kind: totpOnly ? 'totp' : 'password', user: l.username ?? '', secret: l.password ?? '', totp: l.totp ?? '', url: uris[0] ?? '', note }))
+      }
+      for (const k of passkeys) {
+        items.push(mk({ ...common, kind: 'passkey', name: k.rpName || k.rpId || it.name || '', user: k.userName || k.userDisplayName || '', url: k.rpId ? `https://${k.rpId}` : '', note: it.notes ?? '',
+          extra: Object.fromEntries(Object.entries({ rp_id: k.rpId, rp_name: k.rpName, credential_id: k.credentialId, user_handle: k.userHandle, user_display_name: k.userDisplayName, private_key: k.keyValue,
+            key_type: k.keyType, key_algorithm: k.keyAlgorithm, key_curve: k.keyCurve, counter: k.counter, discoverable: k.discoverable, created: k.creationDate }).filter(([, v]) => v != null && v !== '').map(([a, b]) => [a, String(b)])) }))
+      }
     } else if (it.type === 2) {
-      items.push(mk({ ...common, kind: 'text', content: [it.notes, ...extra].filter(Boolean).join('\n') }))
+      const vpn = fromVpn(it.notes ?? '', undefined)
+      if (vpn) items.push({ ...vpn.items[0], name: common.name || vpn.items[0].name, tags, fav: common.fav })
+      else items.push(mk({ ...common, kind: 'text', content: [it.notes, ...extra].filter(Boolean).join('\n') }))
     } else if (it.type === 3) {
       const c = it.card ?? {}
       const lines = [['Karteninhaber', c.cardholderName], ['Marke', c.brand], ['Nummer', c.number], ['Ablauf', c.expMonth && `${c.expMonth}/${c.expYear}`], ['Sicherheitscode', c.code]]
@@ -153,11 +170,23 @@ function fromKeePassXml(xml: string): Parsed {
   return { source: 'KeePass (XML)', items, warnings: items.length ? [] : ['Keine Einträge im XML gefunden.'] }
 }
 
+// ---------- VPN-Konfigurationen (WireGuard .conf, OpenVPN .ovpn) ----------
+function fromVpn(text: string, filename: string | undefined): Parsed | null {
+  const wg = /^\s*\[Interface\]/im.test(text) && /PrivateKey\s*=/i.test(text)
+  const ovpn = /\.ovpn$/i.test(filename ?? '') || (/^\s*(client|dev\s+(tun|tap))\b/im.test(text) && /^\s*remote\s+\S+/im.test(text))
+  if (!wg && !ovpn) return null
+  const server = wg ? /Endpoint\s*=\s*([^\s#]+)/i.exec(text)?.[1] ?? '' : (() => { const m = /^\s*remote\s+(\S+)(?:\s+(\d+))?/im.exec(text); return m ? m[1] + (m[2] ? ':' + m[2] : '') : '' })()
+  const name = (filename ?? '').replace(/\.[^.]+$/, '') || (wg ? 'WireGuard' : 'OpenVPN')
+  return { source: wg ? 'WireGuard (.conf)' : 'OpenVPN (.ovpn)', items: [mk({ kind: 'vpn', name, url: server, content: text, extra: { protocol: wg ? 'wireguard' : 'openvpn' } })], warnings: [] }
+}
+
 // ---------- Einstieg ----------
-export function parseImport(text: string): Parsed {
+export function parseImport(text: string, filename?: string): Parsed {
   const t = text.replace(/^﻿/, '').trim()
   if (!t) return { source: '—', items: [], warnings: ['Datei ist leer.'] }
   try {
+    const vpn = fromVpn(t, filename)
+    if (vpn) return vpn
     if (t.startsWith('<')) return fromKeePassXml(t)
     if (t.startsWith('{') || t.startsWith('[')) {
       const j = JSON.parse(t)
