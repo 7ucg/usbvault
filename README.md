@@ -42,13 +42,14 @@ Der Tresor liegt im Ordner `vault/` neben dem Programm. Kopierst du den ganzen O
 | **Authenticator** | Live-2FA-Codes (TOTP, Steam Guard), Hinzufügen per QR-Bild, von Hand oder per Import |
 | **Import / Export** | Siehe unten. Export als Bitwarden-JSON, Authenticator-JSON oder `otpauth://`-Liste |
 | **Geräte** | Erkennt Windows, Linux, macOS, Android und iOS und passt Hinweise und Tastenkürzel an |
+| **Anleitung** | Eingebaute Anleitung (linke Leiste → „Anleitung“) mit Themen und Export-Schritten für jede unterstützte App |
 | **Oberfläche** | Hell/Dunkel, Handy-Layout, Auto-Sperre bei Inaktivität mit Countdown |
 
 **Tastenkürzel:** `Strg+K` (Mac: `⌘K`) Schnellsuche · `/` Suche · `n` neuer Eintrag · `j` / `k` nächster / voriger Eintrag · `Strg+S` speichern · `?` alle Kürzel · `Esc` schließen.
 
 ## Daten übernehmen (Import)
 
-Unter **Import & Export** ziehst du eine Exportdatei in das Fenster. Das Format wird erkannt, du siehst vorher eine Vorschau mit Duplikat-Erkennung. Auf Wunsch werden die importierten Einträge mit einem Tag `import-<Datum>` markiert, damit du den ganzen Import mit einem Klick wieder rückgängig machen kannst.
+Unter **Import & Export** wählst du zuerst deine alte App und siehst Schritt für Schritt, wie du die Daten dort herausbekommst (die Anleitung dazu steht auch hier unten). Danach ziehst du die Exportdatei in das Fenster. Das Format wird erkannt, du siehst vorher eine Vorschau mit Duplikat-Erkennung. Auf Wunsch werden die importierten Einträge mit einem Tag `import-<Datum>` markiert, damit du den ganzen Import mit einem Klick wieder rückgängig machen kannst.
 
 | Quelle | So exportierst du | Format |
 |---|---|---|
@@ -60,7 +61,8 @@ Unter **Import & Export** ziehst du eine Exportdatei in das Fenster. Das Format 
 | **KeePass / KeePassXC** | Datenbank → Exportieren | `.csv` oder `.xml` |
 | **Proton Pass** | Einstellungen → Exportieren | `.csv` |
 | **Dashlane** | Datei → Exportieren | `.csv` |
-| **Andere** | Beliebige Liste mit Spalten wie `name`, `url`, `username`, `password` | `.csv` oder `.json` |
+| **Apple Passwörter / Safari** | Ablage → Alle Passwörter in Datei exportieren (inkl. Verifizierungscodes) | `.csv` |
+| **Andere** (NordPass, Keeper, RoboForm, Enpass …) | Beliebige Liste mit Spalten wie `name`, `url`, `username`, `password` | `.csv` oder `.json` |
 | **WireGuard / OpenVPN** | Konfigurationsdatei | `.conf` / `.ovpn` (auch per Drag & Drop als VPN-Eintrag) |
 
 Die Authenticator-Apps stehen im nächsten Abschnitt.
@@ -73,7 +75,7 @@ Der Bereich **Authenticator** zeigt die aktuellen Codes aller Einträge, die ein
 
 Konten hinzufügen:
 
-- **QR-Bild:** Bilddatei wählen, hineinziehen oder mit `Strg+V` einen Screenshot einfügen. Der QR-Code wird lokal im Browser gelesen. Auch der „Konten übertragen“-Code von Google Authenticator funktioniert.
+- **QR-Bild** (in der App mit Schritt-für-Schritt-Anleitung je Authenticator-App): Bilddatei wählen, hineinziehen oder mit `Strg+V` einen Screenshot einfügen. Der QR-Code wird lokal im Browser gelesen. Auch der „Konten übertragen“-Code von Google Authenticator funktioniert.
 - **Von Hand:** Dienst, Konto und Secret eintippen (oder einen `otpauth://`-Link einfügen).
 - **Import:** Aegis (JSON, unverschlüsselt), 2FAS (Backup ohne Passwort), Raivo (JSON), Bitwarden Authenticator (JSON), Google Authenticator („Konten übertragen“) oder eine Liste mit `otpauth://`-Links.
 

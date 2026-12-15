@@ -225,3 +225,12 @@ test('Karte und WLAN: Export → Import bewahrt die Karte', () => {
   assert.equal(back[0].kind, 'card'); assert.deepEqual(back[0].extra, items[0].extra)
   assert.deepEqual([back[1].kind, back[1].user, back[1].secret], ['password', 'FritzBox', 'wlan-pw'], 'WLAN kommt als Login zurück')
 })
+
+test('Apple Passwörter, RoboForm (Pwd), Keeper (deutsche Spalten)', () => {
+  const ap = parseImport('Title,URL,Username,Password,Notes,OTPAuth\nGitHub,https://github.com,baron,pw1,hi,otpauth://totp/GitHub:baron?secret=JBSWY3DPEHPK3PXP')
+  assert.equal(ap.source, 'Apple Passwörter (CSV)'); assert.equal(ap.items[0].secret, 'pw1'); assert.match(ap.items[0].totp, /^otpauth/)
+  const rf = parseImport('Name,Url,MatchUrl,Login,Pwd,Note,Folder\nGH,https://github.com,,u,p,n,F')
+  assert.equal(rf.items[0].secret, 'p'); assert.equal(rf.items[0].user, 'u')
+  const kp = parseImport('Ordner,Titel,Login,Passwort,Website,Notizen\nF,GH,u,p,https://github.com,n')
+  assert.equal(kp.items[0].name, 'GH'); assert.equal(kp.items[0].secret, 'p')
+})

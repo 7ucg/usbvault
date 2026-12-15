@@ -5,6 +5,15 @@ Anleitung und Überblick: [README](README.md) · Quellcode: [github.com/7ucg/usb
 
 ## [Unveröffentlicht]
 
+### Neu
+- **Anleitung** in der App (linke Leiste, Schnellsuche): erklärt Erste Schritte, Import, Authenticator, Einträge, Sicherheitscheck, Sicherungen, Bitwarden, andere Geräte und Datenschutz.
+- **Import-Anleitungen:** Unter „Import & Export“ und in der Anleitung wählst du deine alte App und bekommst die Export-Schritte (Bitwarden, LastPass, 1Password, KeePass, Proton Pass, Dashlane, Google/Chrome/Edge, Firefox, Apple Passwörter, Google Authenticator, Aegis, 2FAS, Bitwarden Authenticator, Raivo, Microsoft Authenticator/Authy, WireGuard/OpenVPN, Passkeys).
+- Import erkennt **Apple Passwörter** (CSV) als eigene Quelle.
+
+### Behoben
+- Import: RoboForm-Spalte `Pwd` und deutsche Spaltennamen (`Titel`, `Kennwort`, `Bezeichnung`) werden erkannt; vorher blieb das Passwort leer.
+- Apple-Passwörter-CSV wurde als „1Password“ gemeldet.
+
 ## [0.2.0] – 2026-12-15
 
 ### Neu

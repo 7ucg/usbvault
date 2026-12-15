@@ -45,10 +45,10 @@ export function parseCsv(src: string): string[][] {
 }
 
 const SYN = {
-  name: ['name', 'title', 'account', 'account name', 'item', 'label', 'entry', 'site', 'service'],
+  name: ['name', 'title', 'titel', 'bezeichnung', 'account', 'account name', 'item', 'label', 'entry', 'site', 'service'],
   url: ['url', 'uri', 'login_uri', 'website', 'web site', 'login url', 'address', 'origin'],
   user: ['username', 'login_username', 'login name', 'user name', 'user', 'login', 'email', 'e-mail'],
-  pass: ['password', 'login_password', 'pass', 'passwort'],
+  pass: ['password', 'login_password', 'pass', 'passwort', 'pwd', 'kennwort'],
   note: ['note', 'notes', 'extra', 'comments', 'comment', 'notizen', 'notiz'],
   totp: ['totp', 'login_totp', 'otpauth', 'otp', 'otpsecret', 'otp secret', '2fa'],
   folder: ['folder', 'group', 'grouping', 'tags', 'vault', 'category'],
@@ -62,7 +62,8 @@ function sourceOf(h: string[]) {
   if (has('grouping', 'extra')) return 'LastPass (CSV)'
   if (has('httprealm')) return 'Firefox (CSV)'
   if (has('createtime', 'vault')) return 'Proton Pass (CSV)'
-  if (has('title', 'url', 'username', 'password') && (h.includes('otpauth') || h.includes('archived'))) return '1Password (CSV)'
+  if (has('title', 'url', 'username', 'password') && h.includes('archived')) return '1Password (CSV)'
+  if (has('title', 'url', 'username', 'password', 'otpauth')) return 'Apple Passwörter (CSV)'
   if (has('group', 'title', 'username', 'password')) return 'KeePassXC (CSV)'
   if (has('account', 'login name', 'web site')) return 'KeePass (CSV)'
   if (has('username2') || has('otpsecret')) return 'Dashlane (CSV)'

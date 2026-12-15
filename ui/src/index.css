@@ -258,3 +258,12 @@ kbd { font: inherit; font-size: .82em; padding: 1px 6px; border: 1px solid var(-
 .qrdrop { display: grid; justify-items: center; gap: 6px; text-align: center; padding: 26px 16px; border: 2px dashed var(--line2); border-radius: var(--r); color: var(--acc); cursor: pointer; }
 .qrdrop:hover, .qrdrop.over { border-color: var(--acc); background: var(--acc-soft); } .qrdrop b { color: var(--fg); }
 .authform { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; align-items: end; } .authform .wide { grid-column: 1 / -1; }
+
+/* Anleitungen */
+.chip.pick { border: 1px solid transparent; cursor: pointer; font: inherit; font-size: 13px; padding: 5px 12px; }
+.chip.pick:hover { border-color: var(--acc); } .chip.pick.on { background: var(--acc); color: #fff; }
+.srcsteps { background: var(--panel2); border: 1px solid var(--line2); border-radius: var(--r2); padding: 14px 16px; display: grid; gap: 8px; }
+.srcsteps h4 { margin: 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; } .srcsteps ol { margin: 0; padding-left: 20px; display: grid; gap: 6px; } .srcsteps p { margin: 0; }
+.guide details { border-top: 1px solid var(--line); padding: 10px 0; } .guide details:first-of-type { border-top: 0; }
+.guide summary { display: flex; align-items: center; gap: 8px; color: var(--acc); } .guide summary b { color: var(--fg); }
+.guide details > :not(summary) { margin: 8px 0 0 24px; } .guide ul { padding-left: 18px; display: grid; gap: 4px; }

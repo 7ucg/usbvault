@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Detail from './Detail'
 import Generator from './Generator'
 import Authenticator from './Authenticator'
+import Guide from './Guide'
 import Home from './Home'
 import Icon from './Icon'
 import Import from './Import'
@@ -11,8 +12,8 @@ import StickSetup from './StickSetup'
 import { Audit, Auth, Brand, Settings, type DriveInfo, type Platform, type Prefs } from './Screens'
 import { api, changed, detectDevice, fmtSize, getJson, healthMap, KINDS, kindMeta, quitApp, relTime, store, tagsOf, type Item, type Kind } from './lib'
 
-type View = 'home' | 'all' | 'fav' | Kind | 'trash' | 'audit' | 'settings' | 'import' | 'stick' | 'generator' | 'auth' | `tag:${string}`
-const WIDE: View[] = ['home', 'audit', 'settings', 'import', 'stick', 'generator', 'auth']
+type View = 'home' | 'all' | 'fav' | Kind | 'trash' | 'audit' | 'settings' | 'import' | 'stick' | 'generator' | 'auth' | 'guide' | `tag:${string}`
+const WIDE: View[] = ['home', 'audit', 'settings', 'import', 'stick', 'generator', 'auth', 'guide']
 type Sort = 'name' | 'changed' | 'created'
 const NEW_NAME: Record<Kind, string> = { password: 'Neues Login', totp: 'Neuer Authenticator', passkey: 'Neuer Passkey', vpn: 'Neue VPN-Konfiguration', app: 'Neue Anwendung', text: 'Neue Notiz', file: '', bitwarden: 'Bitwarden-Zugang', card: 'Neue Karte', wifi: 'Neues WLAN' }
 const device = detectDevice()
@@ -211,6 +212,7 @@ function Vault({ prefs, setPrefs, dir, drive, platform, onQuit }: { prefs: Prefs
     { id: 'trash', label: 'Papierkorb', icon: 'trash', run: () => go('trash') },
     { id: 'settings', label: 'Einstellungen', icon: 'gear', run: () => go('settings') },
     { id: 'backup', label: 'Sicherung erstellen', icon: 'archive', run: async () => { const r = await (await api('POST', '/api/backup')).json(); say(`Sicherung erstellt (${fmtSize(r.bytes)})`) } },
+    { id: 'guide', label: 'Anleitung', icon: 'book', run: () => go('guide') },
     { id: 'help', label: 'Tastenkürzel anzeigen', icon: 'command', run: () => setHelp(true) },
     { id: 'lock', label: 'Tresor sperren', icon: 'lock', run: lock },
   ]
@@ -248,6 +250,7 @@ function Vault({ prefs, setPrefs, dir, drive, platform, onQuit }: { prefs: Prefs
           {nav('import', 'Import & Export', 'download')}
           {nav('audit', 'Sicherheitscheck', 'shield')}
           {nav('stick', 'Stick einrichten', 'upload')}
+          {nav('guide', 'Anleitung', 'book')}
           {nav('settings', 'Einstellungen', 'gear')}
           <button className="nav lockbtn" onClick={lock}><Icon n="lock" s={17} /><span>Sperren</span><small title="Automatische Sperre bei Inaktivität">{fmtClock(left)}</small></button>
           <button className="nav lockbtn" onClick={async () => { await api('POST', '/api/lock').catch(() => {}); onQuit() }}><Icon n="power" s={17} /><span>Beenden</span></button>
@@ -256,7 +259,8 @@ function Vault({ prefs, setPrefs, dir, drive, platform, onQuit }: { prefs: Prefs
 
       {view === 'home' && <Home items={items} drive={drive} platform={platform} go={v => go(v)} create={create} open={id => { go('all'); trySel(id) }} say={say} />}
       {view === 'audit' && <Audit items={active} open={id => { go('all'); trySel(id) }} />}
-      {view === 'import' && <Import items={active} reload={load} say={say} openAudit={() => go('audit')} />}
+      {view === 'import' && <Import items={active} reload={load} say={say} openAudit={() => go('audit')} openAuth={() => go('auth')} />}
+      {view === 'guide' && <Guide go={v => go(v)} />}
       {view === 'generator' && <Generator copy={copy} />}
       {view === 'auth' && <Authenticator items={items} reload={load} say={say} copy={copy} open={id => { go('all'); trySel(id) }} />}
       {view === 'stick' && <div className="panel scroll"><h2>USB-Stick einrichten</h2><section className="card"><StickSetup /></section></div>}

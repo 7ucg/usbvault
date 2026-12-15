@@ -3,13 +3,11 @@ import Icon from './Icon'
 import { dupKey, parseImport, type Imp } from './importers'
 import { toAuthenticator, toBitwarden, toOtpLines } from './exporters'
 import { api, type Item } from './lib'
+import { SourcePicker } from './Guide'
 
 interface Loaded { file: string; source: string; items: Imp[]; warnings: string[] }
 
-const SOURCES = ['Bitwarden (JSON, CSV)', 'Google Passwort-Manager / Chrome / Edge (CSV)', 'Firefox (CSV)', 'LastPass (CSV)', '1Password (CSV)',
-  'KeePass / KeePassXC (CSV, XML)', 'Proton Pass (CSV)', 'Dashlane (CSV)', 'Bitwarden Authenticator (JSON, CSV)', 'Aegis (JSON)', '2FAS (.2fas)', 'Raivo (JSON)', 'Google Authenticator (Migrations-Link)', 'otpauth-Listen', 'WireGuard (.conf)', 'OpenVPN (.ovpn)', 'Passkeys aus Bitwarden-JSON', 'andere CSV- und JSON-Listen']
-
-export default function Import({ items, reload, say, openAudit }: { items: Item[]; reload: () => Promise<void>; say: (m: string) => void; openAudit: () => void }) {
+export default function Import({ items, reload, say, openAudit, openAuth }: { items: Item[]; reload: () => Promise<void>; say: (m: string) => void; openAudit: () => void; openAuth: () => void }) {
   const [loaded, setLoaded] = useState<Loaded[]>([])
   const [skipDup, setSkipDup] = useState(true)
   const [useTags, setUseTags] = useState(true)
@@ -83,9 +81,8 @@ export default function Import({ items, reload, say, openAudit }: { items: Item[
           <input ref={input} type="file" hidden multiple accept=".csv,.json,.xml,.txt,.conf,.ovpn,text/csv,application/json,text/xml" onChange={e => { if (e.target.files) read(e.target.files); e.target.value = '' }} />
         </div>
         <p className="mut small">Die Datei wird nur hier im Browser gelesen und direkt verschlüsselt im Tresor gespeichert. Sie wird nirgendwohin gesendet.</p>
-        <div className="chips">{SOURCES.map(s => <span key={s} className="chip">{s}</span>)}</div>
-        <p className="mut small">Nicht lesbar: verschlüsselte Exporte (Bitwarden, Aegis, passwortgeschützte 2FAS-Backups), <code>.kdbx</code>, <code>.1pux</code>. Ein Google-Authenticator-QR-Code muss als Text-Link (<code>otpauth-migration://…</code>) vorliegen, Bilder werden nicht gelesen. Exportiere dort stattdessen als CSV oder JSON (unverschlüsselt) bzw. KeePass als XML.</p>
       </section>
+      <SourcePicker go={v => { if (v === 'auth') openAuth() }} />
       <BwConnect add={l => { setLoaded(x => [...x, l]); setDone(null) }} say={say} items={items} reload={reload} />
 
       {loaded.map((l, i) => (
