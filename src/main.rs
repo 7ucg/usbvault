@@ -723,7 +723,7 @@ fn serve() {
         Ok(s) => s,
         Err(_) => {
             // Läuft derselbe Tresor schon? Dann nur das Browserfenster dorthin öffnen statt eine zweite Instanz zu starten.
-            if !peer::listener_is_other_user(PORT)
+            if peer::listener_trusted(PORT)
                 && probe(PORT).as_deref() == Some(dir.display().to_string().as_str())
             {
                 open_browser(PORT);
