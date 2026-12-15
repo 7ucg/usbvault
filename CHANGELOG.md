@@ -6,6 +6,7 @@ Anleitung und Überblick: [README](README.md) · Quellcode: [github.com/7ucg/usb
 ## [Unveröffentlicht]
 
 ### Neu
+- Anleitung **Automatisch starten beim Einstecken** (README): Linux per systemd-Benutzerdienst und udisks ohne Root (nur für die UUID des eigenen Sticks), Windows per Startordner oder Aufgabenplanung.
 - **Datei-Viewer und Editor:** Textdateien (txt, md, json, log, conf …) ansehen und bearbeiten, CSV/TSV als Tabelle (sortieren, suchen, bearbeiten, Zeilen/Spalten hinzufügen und löschen), PDF seitenweise mit Zoom und „Text kopieren“ (pdf.js, lokal im Browser). „Neue Textdatei“ und „Neue Tabelle (CSV)“ im Neu-Menü. Beim Speichern bleiben Trennzeichen, Zeilenende und Anführungszeichen-Regeln der CSV erhalten.
 - Anleitung für **Microsoft**: Edge-/Authenticator-Passwörter (CSV) und Microsoft Authenticator (kein Export, mit Schritten zum Neu-Einrichten für privates und Geschäftskonto); Authy getrennt.
 - **QR-Scanner mit Kamera** im Authenticator (Handy: Rückkamera, am Handy standardmäßig geöffnet). Mehrere Codes nacheinander möglich, doppelte werden erkannt, Bilder bleiben im Browser.

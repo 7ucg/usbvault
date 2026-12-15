@@ -10,6 +10,7 @@ Ein verschlüsselter, tragbarer Tresor für Passwörter, 2FA-Codes, Notizen und 
 - [Was kann das Tool?](#was-kann-das-tool)
 - [Daten übernehmen (Import)](#daten-übernehmen-import)
 - [Authenticator (2FA)](#authenticator-2fa)
+- [Automatisch starten beim Einstecken](#automatisch-starten-beim-einstecken)
 - [Im Netzwerk nutzen (Handy, Tablet, andere PCs)](#im-netzwerk-nutzen-handy-tablet-andere-pcs)
 - [Bitwarden verbinden](#bitwarden-verbinden)
 - [Sicherheit](#sicherheit)
@@ -85,6 +86,63 @@ Konten hinzufügen:
 - **Import:** Aegis (JSON, unverschlüsselt), 2FAS (Backup ohne Passwort), Raivo (JSON), Bitwarden Authenticator (JSON), Google Authenticator („Konten übertragen“) oder eine Liste mit `otpauth://`-Links.
 
 Nicht unterstützt: HOTP (zählerbasiert) und verschlüsselte Exporte von Aegis und 2FAS. Exportiere dort unverschlüsselt und lösche die Datei danach.
+
+## Automatisch starten beim Einstecken
+
+Ein Programm kann nicht von selbst vom Stick starten: Windows hat Autorun für USB-Sticks seit Windows 7 abgeschaltet, Linux und macOS kannten es nie, und mit reinem Strom (Netzteil, Powerbank) läuft nichts, weil der Stick keinen Prozessor hat. Möglich ist eine **einmalige Einrichtung pro Rechner**, die beim Einstecken des Sticks `usbvault` startet. Entsperrt wird danach wie immer nur mit dem Master-Passwort.
+
+### Linux (systemd + udisks, ohne Root)
+
+1. UUID deines Sticks nachsehen: `lsblk -o LABEL,UUID`. Nur dieser eine Stick löst den Start aus, ein anderer Stick nicht.
+2. Skript `~/.local/bin/usbvault-watch` anlegen (UUID anpassen) und ausführbar machen (`chmod +x ~/.local/bin/usbvault-watch`):
+
+```sh
+#!/bin/sh
+UUID="6BA9-2628"   # <- deine UUID
+armed=1
+udisksctl monitor | while read -r _; do
+  MP=$(findmnt -rn -S "UUID=$UUID" -o TARGET 2>/dev/null)
+  APP="$MP/usbvault/usbvault-linux.com"
+  if [ -n "$MP" ] && [ -x "$APP" ]; then
+    if [ "$armed" = 1 ] && ! pgrep -f "$APP" >/dev/null; then
+      armed=0
+      nohup "$APP" >/dev/null 2>&1 &
+    fi
+  else
+    armed=1   # Stick ist weg: beim nächsten Einstecken wieder starten
+  fi
+done
+```
+
+3. Dienst `~/.config/systemd/user/usbvault-watch.service` anlegen:
+
+```ini
+[Unit]
+Description=USB Vault beim Einstecken starten
+
+[Service]
+ExecStart=%h/.local/bin/usbvault-watch
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+4. Einschalten: `systemctl --user daemon-reload && systemctl --user enable --now usbvault-watch.service`
+5. Wieder entfernen: `systemctl --user disable --now usbvault-watch.service`, dann die beiden Dateien löschen.
+
+Nach dem Beenden des Programms startet es bei noch steckendem Stick nicht von selbst neu, erst nach erneutem Einstecken. Öffnet sich der Browser nicht von allein, rufe `http://127.0.0.1:47831` auf. Das Skript ist in der Logik getestet (drei Ereignisse ergeben einen Start, ein fremder Stick keinen), der Dienst selbst mit einem echten Ausstecken und Einstecken noch nicht.
+
+### Windows
+
+- **Beim Anmelden, wenn der Stick steckt:** `Win+R`, `shell:startup` öffnen und dort die Datei `usbvault-start.bat` anlegen:
+
+```bat
+@echo off
+for %%d in (D E F G H I J K L M N) do if exist %%d:\usbvault\usbvault.exe (start "" %%d:\usbvault\usbvault.exe & goto :eof)
+```
+
+- **Beim Einstecken:** In der Aufgabenplanung eine Aufgabe mit dem Trigger „Bei einem Ereignis“ (Protokoll `Microsoft-Windows-DriverFrameworks-UserMode/Operational`, Ereignis-ID 2003, das Protokoll muss dort zuerst aktiviert werden) und der Aktion `usbvault-start.bat` anlegen. Diese Variante ist ungetestet.
 
 ## Im Netzwerk nutzen (Handy, Tablet, andere PCs)
 
