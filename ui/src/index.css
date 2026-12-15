@@ -246,3 +246,15 @@ kbd { font: inherit; font-size: .82em; padding: 1px 6px; border: 1px solid var(-
   .palbtn { width: auto; flex: none; padding: 8px 12px; margin: 0; } .palbtn span, .palbtn kbd { display: none; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* Authenticator */
+.panel.scroll > .authadd, .authbar, .authgrid { max-width: 1000px; width: 100%; margin-left: auto; margin-right: auto; }
+.authadd { display: grid; gap: 12px; }
+.authbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; } .authbar h3 { margin: 0; } .authbar input { max-width: 240px; }
+.authgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 12px; }
+.acard { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); padding: 12px 14px; display: grid; gap: 2px; min-width: 0; }
+.acard .ahead { display: flex; align-items: center; justify-content: space-between; gap: 8px; } .acard .ahead b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acard .totp { margin-top: 6px; padding: 10px 12px; } .acard .totp.big .code { font-size: 26px; }
+.qrdrop { display: grid; justify-items: center; gap: 6px; text-align: center; padding: 26px 16px; border: 2px dashed var(--line2); border-radius: var(--r); color: var(--acc); cursor: pointer; }
+.qrdrop:hover, .qrdrop.over { border-color: var(--acc); background: var(--acc-soft); } .qrdrop b { color: var(--fg); }
+.authform { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; align-items: end; } .authform .wide { grid-column: 1 / -1; }

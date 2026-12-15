@@ -9,7 +9,7 @@ interface Props {
   items: Item[]
   drive: DriveInfo
   platform: Platform
-  go: (v: 'audit' | 'import' | 'generator' | 'settings' | 'trash') => void
+  go: (v: 'audit' | 'auth' | 'import' | 'generator' | 'settings' | 'trash') => void
   create: (k: Kind) => void
   open: (id: string) => void
   say: (m: string) => void
@@ -59,6 +59,7 @@ export default function Home({ items, drive, platform, go, create, open, say }: 
           <button className="btn" onClick={() => create('card')}><Icon n="card" s={16} /> Karte</button>
           <button className="btn" onClick={() => create('wifi')}><Icon n="wifi" s={16} /> WLAN</button>
           <button className="btn" onClick={() => go('import')}><Icon n="download" s={16} /> Importieren</button>
+          <button className="btn" onClick={() => go('auth')}><Icon n="clock" s={16} /> Authenticator</button>
           <button className="btn" onClick={() => go('generator')}><Icon n="wand" s={16} /> Generator</button>
         </div>
       </section>

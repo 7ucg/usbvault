@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Detail from './Detail'
 import Generator from './Generator'
+import Authenticator from './Authenticator'
 import Home from './Home'
 import Icon from './Icon'
 import Import from './Import'
@@ -10,8 +11,8 @@ import StickSetup from './StickSetup'
 import { Audit, Auth, Brand, Settings, type DriveInfo, type Platform, type Prefs } from './Screens'
 import { api, changed, detectDevice, fmtSize, getJson, healthMap, KINDS, kindMeta, quitApp, relTime, store, tagsOf, type Item, type Kind } from './lib'
 
-type View = 'home' | 'all' | 'fav' | Kind | 'trash' | 'audit' | 'settings' | 'import' | 'stick' | 'generator' | `tag:${string}`
-const WIDE: View[] = ['home', 'audit', 'settings', 'import', 'stick', 'generator']
+type View = 'home' | 'all' | 'fav' | Kind | 'trash' | 'audit' | 'settings' | 'import' | 'stick' | 'generator' | 'auth' | `tag:${string}`
+const WIDE: View[] = ['home', 'audit', 'settings', 'import', 'stick', 'generator', 'auth']
 type Sort = 'name' | 'changed' | 'created'
 const NEW_NAME: Record<Kind, string> = { password: 'Neues Login', totp: 'Neuer Authenticator', passkey: 'Neuer Passkey', vpn: 'Neue VPN-Konfiguration', app: 'Neue Anwendung', text: 'Neue Notiz', file: '', bitwarden: 'Bitwarden-Zugang', card: 'Neue Karte', wifi: 'Neues WLAN' }
 const device = detectDevice()
@@ -203,6 +204,7 @@ function Vault({ prefs, setPrefs, dir, drive, platform, onQuit }: { prefs: Prefs
   const commands: Cmd[] = [
     ...KINDS.filter(k => k.kind !== 'bitwarden').map(k => ({ id: 'new-' + k.kind, label: k.kind === 'file' ? 'Datei hochladen' : `Neu: ${k.label}`, icon: k.icon, run: () => create(k.kind) })),
     { id: 'home', label: 'Zur Übersicht', icon: 'home', run: () => go('home') },
+    { id: 'auth', label: 'Authenticator (2FA-Codes)', icon: 'clock', run: () => go('auth') },
     { id: 'generator', label: 'Passwort-Generator', icon: 'wand', run: () => go('generator') },
     { id: 'import', label: 'Importieren / Exportieren', icon: 'download', run: () => go('import') },
     { id: 'audit', label: 'Sicherheitscheck', icon: 'shield', run: () => go('audit') },
@@ -241,6 +243,7 @@ function Vault({ prefs, setPrefs, dir, drive, platform, onQuit }: { prefs: Prefs
           {tags.map(([t, n]) => nav(`tag:${t}`, t, 'tag', n))}
         </div>
         <div className="navfoot">
+          {nav('auth', 'Authenticator', 'clock')}
           {nav('generator', 'Generator', 'wand')}
           {nav('import', 'Import & Export', 'download')}
           {nav('audit', 'Sicherheitscheck', 'shield')}
@@ -255,6 +258,7 @@ function Vault({ prefs, setPrefs, dir, drive, platform, onQuit }: { prefs: Prefs
       {view === 'audit' && <Audit items={active} open={id => { go('all'); trySel(id) }} />}
       {view === 'import' && <Import items={active} reload={load} say={say} openAudit={() => go('audit')} />}
       {view === 'generator' && <Generator copy={copy} />}
+      {view === 'auth' && <Authenticator items={items} reload={load} say={say} copy={copy} open={id => { go('all'); trySel(id) }} />}
       {view === 'stick' && <div className="panel scroll"><h2>USB-Stick einrichten</h2><section className="card"><StickSetup /></section></div>}
       {view === 'settings' && <Settings prefs={prefs} setPrefs={setPrefs} say={say} dir={dir} drive={drive} platform={platform} device={device} reload={load} />}
 
