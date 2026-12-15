@@ -212,12 +212,12 @@ function BwConnect({ add, say }: { add: (l: Loaded) => void; say: (m: string) =>
       {cli && !cli.found && (
         <div className="notice"><Icon n="warn" s={16} /><span><b>Das Bitwarden-CLI fehlt.</b> Lege die offizielle Datei <code>bw</code> (Windows: <code>bw.exe</code>) in den Ordner <code>usbvault/tools/</code> neben dem Programm auf dem Stick. Quelle: <code>github.com/bitwarden/clients/releases</code> (Release <code>cli-v…</code>, Datei <code>bw-oss-linux-….zip</code> bzw. <code>bw-oss-windows-….zip</code>) oder installiere es im System. Dann diese Seite neu laden.</span></div>
       )}
-      {cli?.found && <p className="small ok-t"><Icon n="check" s={14} /> Bitwarden-CLI {cli.version} {cli.bundled ? '(auf dem Stick, Daten bleiben dort)' : '(im System)'}</p>}
+      {cli?.found && <p className="small ok-t"><Icon n="check" s={14} /> Bitwarden-CLI {cli.version} {cli.bundled ? '(vom Stick)' : '(im System)'}</p>}
       {cli?.found && (
         <details>
           <summary className="small">Anmelden mit API-Schlüssel (ohne Terminal)</summary>
           <div className="stack" style={{ marginTop: 10 }}>
-            <p className="mut small">Den persönlichen API-Schlüssel (<code>client_id</code> und <code>client_secret</code>) findest du in den Bitwarden-Kontoeinstellungen. Er wird nur für die Anmeldung an dein lokales <code>bw</code> übergeben. Bei einem EU-Konto: Server <code>https://vault.bitwarden.eu</code>.</p>
+            <p className="mut small">Den persönlichen API-Schlüssel (<code>client_id</code> und <code>client_secret</code>) findest du in den Bitwarden-Kontoeinstellungen. Er wird nur für die Anmeldung an dein lokales <code>bw</code> übergeben. Der Anmeldezustand liegt in einem Temp-Ordner und wird beim Beenden der App gelöscht, auf dem Stick bleibt nichts zurück. Du meldest dich dafür bei jedem Start neu an. Bei einem EU-Konto: Server <code>https://vault.bitwarden.eu</code>.</p>
             <input placeholder="client_id (user.…)" value={cid} onChange={e => setCid(e.target.value)} autoComplete="off" spellCheck={false} />
             <input type="password" placeholder="client_secret" value={csec} onChange={e => setCsec(e.target.value)} autoComplete="off" />
             <input placeholder="Server (optional, z. B. https://vault.bitwarden.eu)" value={srv} onChange={e => setSrv(e.target.value)} autoComplete="off" spellCheck={false} />

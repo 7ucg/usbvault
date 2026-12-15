@@ -97,6 +97,7 @@ struct St {
     drive: drive::Drive,
     bw_child: Option<std::process::Child>, // selbst gestartetes `bw serve`
     bw_unlocked: Option<u16>, // Port eines von UNS entsperrten bw serve (wird wieder gesperrt)
+    bw_tmp: Option<PathBuf>, // Arbeitsordner des mitgelieferten bw: nur für diese Sitzung, wird beim Beenden gelöscht
 }
 
 fn rand_bytes<const N: usize>() -> [u8; N] {
@@ -889,11 +890,20 @@ fn probe(port: u16) -> Option<String> {
 fn bw_cli(st: &St) -> bw::Cli {
     bw::find_cli(st.dir.parent())
 }
-fn bw_data(st: &St) -> PathBuf {
-    st.dir
-        .parent()
-        .map(|p| p.join("bw-data"))
-        .unwrap_or_else(|| st.dir.join("bw-data"))
+/// Datenordner des mitgelieferten bw (Anmeldezustand, Tresor-Zwischenspeicher): ein Wegwerf-Ordner pro Sitzung im Temp-Verzeichnis,
+/// damit auf dem Stick keine Zugangsdaten zurückbleiben. Wird beim Beenden gelöscht.
+fn bw_data(st: &mut St) -> PathBuf {
+    if st.bw_tmp.is_none() {
+        let d = std::env::temp_dir().join(format!("usbvault-bw-{}", rand_hex(8)));
+        let _ = fs::create_dir_all(&d);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
+        }
+        st.bw_tmp = Some(d);
+    }
+    st.bw_tmp.clone().unwrap_or_default()
 }
 fn bw_missing() -> String {
     "Bitwarden-CLI (bw) nicht gefunden. Lege die offizielle Datei bw (Windows: bw.exe) in den Ordner usbvault/tools/ neben dem Programm (Quelle: github.com/bitwarden/clients/releases, Release cli-v…) oder installiere es im System.".into()
@@ -954,6 +964,7 @@ fn serve() {
         drive,
         bw_child: None,
         bw_unlocked: None,
+        bw_tmp: None,
     };
     for mut rq in server.incoming_requests() {
         let r = handle(&mut st, &mut rq);
@@ -965,6 +976,9 @@ fn serve() {
     bw_relock(&mut st);
     if let Some(mut c) = st.bw_child.take() {
         let _ = c.kill(); // selbst gestartetes bw serve nicht verwaist zurücklassen
+    }
+    if let Some(d) = st.bw_tmp.take() {
+        let _ = fs::remove_dir_all(d); // keine Anmeldedaten zurücklassen
     }
 }
 
@@ -987,6 +1001,7 @@ mod tests {
             drive: drive::Drive::allow_for_tests(),
             bw_child: None,
             bw_unlocked: None,
+            bw_tmp: None,
         }
     }
     fn tmp() -> PathBuf {
