@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import Icon from './Icon'
 import StickSetup from './StickSetup'
 import type { Backup } from './Home'
-import { api, fmtDate, fmtSize, getJson, relTime, strength, type Device, type Info, type Item } from './lib'
+import { api, REPO, fmtDate, fmtSize, getJson, relTime, strength, type Device, type Info, type Item } from './lib'
 
 export interface Prefs { theme: 'auto' | 'dark' | 'light'; idle: number; clip: number }
 
@@ -23,7 +23,7 @@ export function Meter({ pw }: { pw: string }) {
 type Mode = 'login' | 'create' | 'recover'
 
 export interface DriveInfo { ok: boolean; kind: string; device: string }
-export interface Platform { os: string; arch: string }
+export interface Platform { os: string; arch: string; version?: string }
 
 export function Auth({ exists, legacy, dir, drive, onDone, onQuit }: { exists: boolean; legacy: boolean; dir: string; drive: DriveInfo; onDone: () => void; onQuit: () => void }) {
   const [stick, setStick] = useState(false)
@@ -165,6 +165,20 @@ export function Settings({ prefs, setPrefs, say, dir, drive, platform, device, r
           <dt>Programm läuft auf</dt><dd>{platform.os} · {platform.arch}</dd>
         </dl>
         <p className="mut small">Auf dem Stick liegen Programme für <b>Windows</b> (<code>usbvault.exe</code>) und <b>Linux</b> (<code>usbvault-linux.com</code>). <b>macOS</b> ist noch nicht gebaut. Auf <b>Android</b> und <b>iOS</b> kann ein Programm nicht von einem Stick starten, dort lässt sich der Tresor nur über Bitwarden-Export/-Import mitnehmen. Die Oberfläche passt Wortwahl, Tastenkürzel und Bedienung an das jeweilige Gerät an ({device.mod}-Taste, {device.files}).</p>
+      </section>
+      <section className="card">
+        <h3><Icon n="link" s={16} /> Über USB Vault</h3>
+        <dl>
+          <dt>Version</dt><dd>{platform.version ?? '–'}</dd>
+          <dt>Lizenz</dt><dd>MIT, freie Software</dd>
+          <dt>Quellcode</dt><dd><a href={REPO} target="_blank" rel="noopener noreferrer">{REPO.replace('https://', '')}</a></dd>
+        </dl>
+        <div className="row">
+          <a className="btn" href={`${REPO}#readme`} target="_blank" rel="noopener noreferrer">Anleitung</a>
+          <a className="btn" href={`${REPO}/blob/main/CHANGELOG.md`} target="_blank" rel="noopener noreferrer">Änderungen</a>
+          <a className="btn" href={`${REPO}/issues`} target="_blank" rel="noopener noreferrer">Fehler melden</a>
+        </div>
+        <p className="mut small">Diese Links öffnen GitHub in deinem Browser. Das Programm selbst sendet nichts ins Internet.</p>
       </section>
       <section className="card">
         <h3><Icon n="key" s={16} /> Master-Passwort ändern</h3>

@@ -1,3 +1,4 @@
+export const REPO = 'https://github.com/7ucg/usbvault'
 export type Kind = 'password' | 'text' | 'file' | 'passkey' | 'vpn' | 'totp' | 'app' | 'bitwarden' | 'card' | 'wifi'
 export interface Item {
   id: string; kind: Kind; name: string; user: string; secret: string; url: string

@@ -1,4 +1,44 @@
-target/
+# Build
+/target/
 ui/node_modules/
-usbstick/
+ui/*.tsbuildinfo
+# ui/dist/index.html bleibt im Repo: damit lässt sich die Binary ohne Node bauen (cargo build)
+
+# Der Stick und alles, was darauf entsteht – niemals einchecken
+/usbstick/
 vault/
+backups/
+tools/
+*.enc
+vault.json
+usbvault-recovery-key*.txt
+
+# Klartext-Exporte aus der App und von anderen Passwortmanagern (enthalten Passwörter und 2FA-Secrets)
+usbvault-bitwarden-*.json
+usbvault-authenticator-*.json
+usbvault-otpauth-*.txt
+bitwarden_export*
+Chrome*Passwords*.csv
+*passwords*.csv
+*.2fas
+aegis-export*
+
+# Geheimnisse und Schlüssel
+.env
+.env.*
+*.pem
+*.key
+
+# Logs, Editor, System
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Werkzeug-Zwischenstände
+.remember/
+.claude/
+graphify-out/

@@ -721,7 +721,7 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                 "dir": st.dir.display().to_string(),
                 "port": st.port,
                 "drive": st.drive,
-                "platform": { "os": std::env::consts::OS, "arch": std::env::consts::ARCH },
+                "platform": { "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "version": env!("CARGO_PKG_VERSION") },
             }));
         }
         (Method::Post, ["api", "unlock"]) => {

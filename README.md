@@ -1,0 +1,159 @@
+# USB Vault
+
+Ein verschlüsselter, tragbarer Tresor für Passwörter, 2FA-Codes, Notizen und Dateien. Er liegt **auf deinem USB-Stick** und läuft von dort: ein einziges Programm, keine Installation, kein Konto, keine Cloud.
+
+*English in short: a portable, encrypted password and 2FA vault that runs from a USB stick. One Rust binary serves a React UI on `127.0.0.1`; data is encrypted with XChaCha20-Poly1305 (Argon2id key derivation). Free software under the MIT license.*
+
+[![Lizenz: MIT](https://img.shields.io/badge/Lizenz-MIT-blue.svg)](LICENSE)
+
+- [Schnellstart](#schnellstart)
+- [Was kann das Tool?](#was-kann-das-tool)
+- [Daten übernehmen (Import)](#daten-übernehmen-import)
+- [Authenticator (2FA)](#authenticator-2fa)
+- [Bitwarden verbinden](#bitwarden-verbinden)
+- [Sicherheit](#sicherheit)
+- [Grenzen](#grenzen)
+- [Selbst bauen](#selbst-bauen)
+- [Mitmachen, Fehler melden, Änderungen](#mitmachen-fehler-melden-änderungen)
+
+## Schnellstart
+
+1. **Programm auf den Stick legen.** Lege den Ordner `usbvault/` mit dem Programm auf den Stick (selbst gebaut, siehe [Selbst bauen](#selbst-bauen); fertige Programme gibt es erst, wenn ein Release veröffentlicht ist). Auf dem Stick liegt außerdem `START-HIER.html`, das dir je nach Gerät zeigt, welche Datei du starten musst.
+2. **Starten.**
+   - Windows: `usbvault.exe` doppelklicken. Bei der SmartScreen-Warnung „Weitere Informationen → Trotzdem ausführen“ (das Programm ist nicht signiert).
+   - Linux: `usbvault-linux.com` doppelklicken oder im Terminal starten. Ist der Stick ohne Ausführrecht eingehängt, kopiere die Datei auf die Platte und starte sie mit `USBVAULT_DIR=/Pfad/zum/Stick/usbvault/vault`.
+3. **Der Browser öffnet sich** auf `http://127.0.0.1:47831`. Beim ersten Start legst du ein **Master-Passwort** fest und bekommst einen **Recovery-Key**. Der Recovery-Key wird nur einmal angezeigt. Bewahre ihn getrennt vom Stick auf (Papier oder anderer Passwortmanager).
+4. **Arbeiten.** Einträge anlegen oder Daten importieren. Mit „Sperren“ oder „Beenden“ in der linken Leiste schließt du den Tresor wieder. Danach kannst du den Stick abziehen.
+
+Ist der Stick noch nicht eingerichtet, geht das in der Oberfläche unter **Stick einrichten** (Formatieren und Programm kopieren, alles per Klick, mit Sicherheitsabfrage). Der Tresor lässt sich **nur auf USB-Sticks** anlegen, nie auf einer eingebauten SSD oder Festplatte.
+
+Der Tresor liegt im Ordner `vault/` neben dem Programm. Kopierst du den ganzen Ordner `usbvault/`, hast du ein vollständiges Abbild.
+
+## Was kann das Tool?
+
+| Bereich | Funktionen |
+|---|---|
+| **Einträge** | Logins, Notizen, Dateien (auch Bilder, ZIPs, beliebige Formate), Passkeys, VPN-Konfigurationen (WireGuard `.conf`, OpenVPN `.ovpn`), Authenticator-Konten, Anwendungen, Karten (Kartennummer-Prüfung, Marke), WLAN (mit QR-Code zum Scannen) |
+| **Ordnen** | Favoriten, Tags, Sortierung nach Name, Änderung oder Erstellung, Suche, Schnellsuche mit Strg+K |
+| **Sicherheit der Einträge** | Passwort-Generator, Stärke-Anzeige, Sicherheitscheck (schwach, doppelt, alt, ohne 2FA), Passwort-Verlauf (letzte 10), Geheimnisse werden nach 20 s wieder verborgen, Zwischenablage wird automatisch geleert |
+| **Papierkorb** | Gelöschtes bleibt 30 Tage im Papierkorb, mit „Rückgängig“ |
+| **Sicherungen** | Sicherung erstellen, zurückspielen, löschen. Vor jedem Zurückspielen wird der aktuelle Stand automatisch gesichert |
+| **Recovery** | Recovery-Key erneuern, Master-Passwort ändern. Alte Schlüssel werden auch in bestehenden Sicherungen auf dem Stick ungültig |
+| **Authenticator** | Live-2FA-Codes (TOTP, Steam Guard), Hinzufügen per QR-Bild, von Hand oder per Import |
+| **Import / Export** | Siehe unten. Export als Bitwarden-JSON, Authenticator-JSON oder `otpauth://`-Liste |
+| **Geräte** | Erkennt Windows, Linux, macOS, Android und iOS und passt Hinweise und Tastenkürzel an |
+| **Oberfläche** | Hell/Dunkel, Handy-Layout, Auto-Sperre bei Inaktivität mit Countdown |
+
+**Tastenkürzel:** `Strg+K` (Mac: `⌘K`) Schnellsuche · `/` Suche · `n` neuer Eintrag · `j` / `k` nächster / voriger Eintrag · `Strg+S` speichern · `?` alle Kürzel · `Esc` schließen.
+
+## Daten übernehmen (Import)
+
+Unter **Import & Export** ziehst du eine Exportdatei in das Fenster. Das Format wird erkannt, du siehst vorher eine Vorschau mit Duplikat-Erkennung. Auf Wunsch werden die importierten Einträge mit einem Tag `import-<Datum>` markiert, damit du den ganzen Import mit einem Klick wieder rückgängig machen kannst.
+
+| Quelle | So exportierst du | Format |
+|---|---|---|
+| **Bitwarden** | Web-Tresor → Tools → Tresor exportieren | `.json` (unverschlüsselt) oder `.csv` |
+| **Google Passwortmanager / Chrome / Edge** | `passwords.google.com` → Einstellungen → Passwörter exportieren, oder `chrome://password-manager/settings` | `.csv` |
+| **Firefox** | `about:logins` → Menü → Passwörter exportieren | `.csv` |
+| **LastPass** | Erweiterte Optionen → Exportieren | `.csv` |
+| **1Password** | Datei → Exportieren | `.csv` |
+| **KeePass / KeePassXC** | Datenbank → Exportieren | `.csv` oder `.xml` |
+| **Proton Pass** | Einstellungen → Exportieren | `.csv` |
+| **Dashlane** | Datei → Exportieren | `.csv` |
+| **Andere** | Beliebige Liste mit Spalten wie `name`, `url`, `username`, `password` | `.csv` oder `.json` |
+| **WireGuard / OpenVPN** | Konfigurationsdatei | `.conf` / `.ovpn` (auch per Drag & Drop als VPN-Eintrag) |
+
+Die Authenticator-Apps stehen im nächsten Abschnitt.
+
+> **Wichtig:** Exportdateien enthalten alle Passwörter im Klartext. Lösche sie nach dem Import endgültig (auch aus dem Papierkorb und aus den Downloads). Das Repo ignoriert solche Dateien in `.gitignore`, damit sie nicht versehentlich eingecheckt werden.
+
+## Authenticator (2FA)
+
+Der Bereich **Authenticator** zeigt die aktuellen Codes aller Einträge, die ein 2FA-Secret haben, mit Countdown. Ein Klick kopiert den Code. Unterstützt werden TOTP nach RFC 6238 (SHA-1/256/512, 6–8 Stellen, beliebiges Intervall) und Steam Guard.
+
+Konten hinzufügen:
+
+- **QR-Bild:** Bilddatei wählen, hineinziehen oder mit `Strg+V` einen Screenshot einfügen. Der QR-Code wird lokal im Browser gelesen. Auch der „Konten übertragen“-Code von Google Authenticator funktioniert.
+- **Von Hand:** Dienst, Konto und Secret eintippen (oder einen `otpauth://`-Link einfügen).
+- **Import:** Aegis (JSON, unverschlüsselt), 2FAS (Backup ohne Passwort), Raivo (JSON), Bitwarden Authenticator (JSON), Google Authenticator („Konten übertragen“) oder eine Liste mit `otpauth://`-Links.
+
+Nicht unterstützt: HOTP (zählerbasiert) und verschlüsselte Exporte von Aegis und 2FAS. Exportiere dort unverschlüsselt und lösche die Datei danach.
+
+## Bitwarden verbinden
+
+Zusätzlich zum Datei-Import kannst du direkt aus deinem Bitwarden-Konto übernehmen. Dafür braucht das Tool das offizielle **Bitwarden-CLI** (`bw`). Es liegt nicht im Repo (eigene Lizenz). Lade die passende Datei von [github.com/bitwarden/clients/releases](https://github.com/bitwarden/clients/releases) (Release `cli-v…`) und lege sie als `usbvault/tools/bw` (Windows: `bw.exe`) neben das Programm.
+
+In der Oberfläche unter **Import & Export → Bitwarden** meldest du dich auf einem von drei Wegen an: **API-Schlüssel** (Bitwarden-Web → Einstellungen → Sicherheit → Schlüssel), **E-Mail + Master-Passwort** (inklusive Zwei-Faktor-Code oder Code für neue Geräte) oder **SSO**. Optional merkt sich das Tool die Anmeldung **verschlüsselt in deinem Tresor** (nicht im Klartext). Der Zugriff ist nur lesend, über `127.0.0.1`, und die Sitzung wird beim Beenden gelöscht.
+
+## Sicherheit
+
+- **Verschlüsselung:** Das Master-Passwort wird mit **Argon2id** (128 MiB, 3 Durchgänge, 2 Spuren) zu einem Schlüssel verarbeitet, der einen zufälligen 256-Bit-Tresorschlüssel entpackt. Einträge und Dateien werden mit **XChaCha20-Poly1305** verschlüsselt (mit Zusatzdaten, die Einträge an ihre Rolle binden) und vorher komprimiert. Der Recovery-Key entpackt denselben Tresorschlüssel.
+- **Quantenresistent:** Es kommen nur symmetrische 256-Bit-Verfahren zum Einsatz. Ein Quantenrechner (Grover) halbiert deren Stärke auf 128 Bit, RSA oder elliptische Kurven gibt es hier nicht.
+- **Nur lokal:** Das Programm lauscht auf `127.0.0.1` (Port 47831, sonst ein freier Port). Es sendet nichts ins Internet. Ausnahme: Bitwarden-Anbindung, die du selbst startest (dann spricht das `bw`-CLI mit Bitwarden).
+- **Schutz gegen fremde Zugriffe:** Prüfung von Host und Origin und ein Pflicht-Header bei Schreibzugriffen (CSRF), Cookie `HttpOnly` und `SameSite=Strict`, Größenlimits, nur ein Programmexemplar pro Tresor. Auf Linux wird zusätzlich geprüft, dass nur dein eigener Benutzer die Verbindung nutzen kann.
+- **Nur auf USB-Sticks:** Die Laufwerkserkennung (Linux, Windows) verweigert das Anlegen eines Tresors auf SSD, HDD, Netzlaufwerk oder RAM-Disk.
+- **Offener Code:** Der Quellcode ist öffentlich und überschaubar (Rust-Server in `src/`, Oberfläche in `ui/`). Prüfe ihn, bevor du ihm deine Passwörter anvertraust.
+
+Sicherheitslücken bitte **nicht öffentlich** melden, sondern über [GitHub Security Advisories](https://github.com/7ucg/usbvault/security/advisories/new).
+
+## Grenzen
+
+Ehrlich vorweg:
+
+- **Kein Browser-Autofill und keine Erweiterung.** Passwörter kopierst du aus dem Tresor.
+- **Keine Synchronisation.** Der Tresor existiert einmal, auf dem Stick. Mach Sicherungen (Übersicht → „Jetzt sichern“) und kopiere den Ordner `backups/` zusätzlich auf einen anderen Datenträger. Kopien außerhalb des Sticks lassen sich nicht rückwirkend ungültig machen.
+- **Passkeys** werden gespeichert und exportiert, aber nicht zum Anmelden benutzt.
+- **Android und iOS** können keine Programme von einem Stick starten. Dort lässt sich der Tresor nur über einen Export/Import mitnehmen.
+- **macOS:** Der Quellcode ist vorbereitet (siehe `.github/workflows/build.yml`), ein fertiges Programm gibt es noch nicht. Der Workflow ist noch nie gelaufen.
+- Die Programme sind **nicht signiert** (Windows SmartScreen warnt).
+- Das Tool ist neu und **nicht extern auditiert**. Verlass dich nicht allein darauf: halte eine zweite Sicherung wichtiger Zugänge bereit.
+
+## Selbst bauen
+
+Voraussetzungen: Rust (stable, Edition 2024), Node.js 22 oder neuer.
+
+```bash
+# Oberfläche bauen (erzeugt ui/dist/index.html, wird in die Binary eingebettet)
+cd ui && npm ci && npm run build && cd ..
+
+# Linux (statisch, läuft auf jeder Distribution)
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl   # → target/…/release/usbvault
+
+# Windows (Cross-Build von Linux; braucht mingw-w64)
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --target x86_64-pc-windows-gnu       # → usbvault.exe
+```
+
+`ui/dist/index.html` ist im Repo eingecheckt, `cargo build` funktioniert also auch ohne Node, solange du die Oberfläche nicht änderst.
+
+Tests und Prüfungen:
+
+```bash
+cargo test                 # Rust: Krypto, Tresor, Papierkorb, Sicherungen, bw-Anbindung …
+cd ui && npm test          # Importer und TOTP
+cd ui && npm run lint
+```
+
+Entwicklung: Mit `USBVAULT_DIR=/tmp/test/vault USBVAULT_ALLOW_ANY_DRIVE=1 cargo run` startest du einen Test-Tresor außerhalb eines Sticks. Die Variable `USBVAULT_ALLOW_ANY_DRIVE` schaltet die Laufwerkprüfung ab und ist nur für Tests gedacht.
+
+Aufbau:
+
+```
+src/main.rs      Server, Tresor-Format, Einträge, Sicherungen, API
+src/bw.rs        Anbindung an das Bitwarden-CLI
+src/drive.rs     Erkennung von USB-Sticks (nur dort darf ein Tresor entstehen)
+src/peer.rs      Prüfung, dass die Verbindung vom eigenen Benutzer kommt (Linux)
+src/setup.rs     Stick einrichten (formatieren, Programm kopieren)
+ui/src/          React-Oberfläche, Importer (importers.ts), TOTP (totp.ts), QR (qr.ts)
+assets/          START-HIER.html für den Stick
+```
+
+## Mitmachen, Fehler melden, Änderungen
+
+- Fehler und Wünsche: [Issues](https://github.com/7ucg/usbvault/issues)
+- Was sich geändert hat: [CHANGELOG.md](CHANGELOG.md)
+- Das Tool zeigt dieselben Links unter **Einstellungen → Über USB Vault**.
+- Pull Requests sind willkommen. Bitte mit Tests (`cargo test`, `npm test`) und ohne Abhängigkeiten, die nicht nötig sind.
+
+Lizenz: [MIT](LICENSE).
