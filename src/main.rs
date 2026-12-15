@@ -98,6 +98,8 @@ struct St {
     bw_child: Option<std::process::Child>, // selbst gestartetes `bw serve`
     bw_unlocked: Option<u16>, // Port eines von UNS entsperrten bw serve (wird wieder gesperrt)
     bw_tmp: Option<PathBuf>, // Arbeitsordner des mitgelieferten bw: nur für diese Sitzung, wird beim Beenden gelöscht
+    bw_login: Option<std::process::Child>, // laufende SSO-Anmeldung (bw login --sso)
+    bw_sso: Option<bool>,    // Ergebnis der letzten SSO-Anmeldung
 }
 
 fn rand_bytes<const N: usize>() -> [u8; N] {
@@ -569,6 +571,14 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                 client_secret: String,
                 #[serde(default)]
                 server: String,
+                #[serde(default)]
+                email: String,
+                #[serde(default)]
+                method: String,
+                #[serde(default)]
+                code: String,
+                #[serde(default)]
+                identifier: String,
             }
             let Ok(r) = serde_json::from_slice::<R>(&body(rq)) else {
                 return text(400, "json");
@@ -578,7 +588,10 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
             }
             let fail = |e: String| text(502, &e);
             let parse = |b: &str| serde_json::from_str::<serde_json::Value>(b).unwrap_or_default();
-            let data = if matches!(*op, "cli" | "login" | "start") {
+            let data = if matches!(
+                *op,
+                "cli" | "login" | "login_password" | "login_sso" | "start"
+            ) {
                 match bw_data(st) {
                     Ok(d) => d,
                     Err(e) => return fail(e),
@@ -653,50 +666,134 @@ fn handle(st: &mut St, rq: &mut Request) -> Resp {
                         .as_ref()
                         .and_then(|_| bw::command(&c, &data).arg("status").output().ok())
                         .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok());
+                    if let Some(ch) = st.bw_login.as_mut() {
+                        if let Ok(Some(status)) = ch.try_wait() {
+                            st.bw_sso = Some(status.success());
+                            st.bw_login = None;
+                        }
+                    }
+                    let sso = if st.bw_login.is_some() {
+                        "running"
+                    } else {
+                        match st.bw_sso {
+                            Some(true) => "done",
+                            Some(false) => "failed",
+                            None => "none",
+                        }
+                    };
+                    let sso_message = if sso == "failed" {
+                        fs::read_to_string(data.join("sso.log")).ok().and_then(|t| {
+                            t.lines()
+                                .map(str::trim)
+                                .find(|l| !l.is_empty())
+                                .map(|l| l.chars().take(200).collect::<String>())
+                        })
+                    } else {
+                        None
+                    };
                     json(&serde_json::json!({
+                        "sso": sso, "sso_message": sso_message,
                         "found": version.is_some(), "bundled": c.bundled, "version": version, "path": c.path.display().to_string(),
                         "login": local.as_ref().and_then(|v| v["status"].as_str()), "email": local.as_ref().and_then(|v| v["userEmail"].as_str()),
                     }))
                 }
                 "login" => {
-                    // Anmeldung ohne Terminal per persönlichem API-Schlüssel; die Zugangsdaten gehen nur als Umgebungsvariablen an bw
+                    // Anmeldung per persönlichem API-Schlüssel; die Zugangsdaten gehen nur als Umgebungsvariablen an bw
                     if r.client_id.is_empty() || r.client_secret.is_empty() {
                         return text(400, "client_id und client_secret erforderlich");
                     }
                     let c = bw_cli(st);
-                    if !r.server.is_empty() {
-                        if !bw::valid_server(&r.server) {
-                            return text(400, "Ungültige Server-Adresse (https://… erforderlich)");
-                        }
-                        let _ = bw::command(&c, &data)
-                            .args(["config", "server", &r.server])
-                            .output();
+                    if let Err(e) = bw_set_server(&c, &data, &r.server) {
+                        return text(400, &e);
                     }
-                    match bw::command(&c, &data)
-                        .args(["login", "--apikey", "--nointeraction"])
-                        .env("BW_CLIENTID", &r.client_id)
-                        .env("BW_CLIENTSECRET", &r.client_secret)
-                        .stdin(std::process::Stdio::null())
-                        .output()
-                    {
-                        Ok(o) => {
-                            let msg = format!(
-                                "{}{}",
-                                String::from_utf8_lossy(&o.stdout),
-                                String::from_utf8_lossy(&o.stderr)
-                            );
-                            let msg = msg
-                                .lines()
-                                .map(str::trim)
-                                .find(|l| !l.is_empty())
-                                .unwrap_or("")
-                                .chars()
-                                .take(200)
-                                .collect::<String>();
-                            json(&serde_json::json!({ "ok": o.status.success(), "message": msg }))
+                    match bw_login_run(
+                        &c,
+                        &data,
+                        &["login", "--apikey", "--nointeraction"],
+                        &[
+                            ("BW_CLIENTID", &r.client_id),
+                            ("BW_CLIENTSECRET", &r.client_secret),
+                        ],
+                    ) {
+                        Some((ok, message)) => {
+                            json(&serde_json::json!({ "ok": ok, "message": message }))
+                        }
+                        None => fail(bw_missing()),
+                    }
+                }
+                "login_password" => {
+                    // E-Mail + Master-Passwort (+ Zwei-Faktor). Das Passwort geht nur per Umgebungsvariable (--passwordenv), nie als Argument
+                    if !bw::valid_email(&r.email) || r.password.is_empty() {
+                        return text(400, "Gültige E-Mail-Adresse und Passwort erforderlich");
+                    }
+                    if !bw::valid_method(&r.method) || !bw::valid_code(&r.code) {
+                        return text(400, "Ungültige Zwei-Faktor-Angabe");
+                    }
+                    let c = bw_cli(st);
+                    if let Err(e) = bw_set_server(&c, &data, &r.server) {
+                        return text(400, &e);
+                    }
+                    let mut args = vec![
+                        "login",
+                        r.email.as_str(),
+                        "--passwordenv",
+                        "BW_PASSWORD",
+                        "--nointeraction",
+                    ];
+                    if !r.method.is_empty() {
+                        args.extend(["--method", r.method.as_str()]);
+                    }
+                    if !r.code.is_empty() {
+                        args.extend(["--code", r.code.as_str()]);
+                    }
+                    match bw_login_run(&c, &data, &args, &[("BW_PASSWORD", &r.password)]) {
+                        Some((ok, message)) => {
+                            json(&serde_json::json!({ "ok": ok, "message": message }))
+                        }
+                        None => fail(bw_missing()),
+                    }
+                }
+                "login_sso" => {
+                    // Single Sign-On: bw öffnet den Browser; die Anmeldung läuft im Hintergrund, die Oberfläche fragt den Status ab
+                    if st.bw_login.is_some() {
+                        return json(
+                            &serde_json::json!({ "started": false, "message": "SSO-Anmeldung läuft bereits" }),
+                        );
+                    }
+                    if !bw::valid_identifier(&r.identifier) {
+                        return text(400, "Ungültige Organisationskennung");
+                    }
+                    let c = bw_cli(st);
+                    if let Err(e) = bw_set_server(&c, &data, &r.server) {
+                        return text(400, &e);
+                    }
+                    let mut args = vec!["login", "--sso"];
+                    if !r.identifier.is_empty() {
+                        args.push(r.identifier.as_str());
+                    }
+                    args.push("--nointeraction");
+                    let log = fs::File::create(data.join("sso.log"));
+                    let mut cmd = bw::command(&c, &data);
+                    cmd.args(&args).stdin(std::process::Stdio::null());
+                    if let Ok(f) = log.and_then(|f| f.try_clone().map(|g| (f, g))) {
+                        cmd.stdout(f.0).stderr(f.1);
+                    }
+                    match cmd.spawn() {
+                        Ok(child) => {
+                            st.bw_login = Some(child);
+                            st.bw_sso = None;
+                            json(&serde_json::json!({ "started": true }))
                         }
                         Err(_) => fail(bw_missing()),
                     }
+                }
+                "login_cancel" => {
+                    if let Some(mut c) = st.bw_login.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                    st.bw_sso = None;
+                    json(&serde_json::json!({ "cancelled": true }))
                 }
                 "start" => {
                     if st.bw_child.is_some() {
@@ -951,6 +1048,49 @@ fn bw_cleanup_stale() {
         }
     }
 }
+/// Führt `bw login …` aus; liefert (Erfolg, erste Meldungszeile). Die übrige Ausgabe wird verworfen (sie kann einen Sitzungsschlüssel enthalten).
+fn bw_login_run(
+    c: &bw::Cli,
+    data: &std::path::Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Option<(bool, String)> {
+    let mut cmd = bw::command(c, data);
+    cmd.args(args).stdin(std::process::Stdio::null());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let o = cmd.output().ok()?;
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let first = all
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect::<String>();
+    Some((o.status.success(), first))
+}
+
+/// Setzt (falls angegeben) den Bitwarden-Server, z. B. https://vault.bitwarden.eu für EU-Konten.
+fn bw_set_server(c: &bw::Cli, data: &std::path::Path, server: &str) -> Result<(), String> {
+    if server.is_empty() {
+        return Ok(());
+    }
+    if !bw::valid_server(server) {
+        return Err("Ungültige Server-Adresse (https://… erforderlich)".into());
+    }
+    let _ = bw::command(c, data)
+        .args(["config", "server", server])
+        .output();
+    Ok(())
+}
+
 fn bw_missing() -> String {
     "Bitwarden-CLI (bw) nicht gefunden. Lege die offizielle Datei bw (Windows: bw.exe) in den Ordner usbvault/tools/ neben dem Programm (Quelle: github.com/bitwarden/clients/releases, Release cli-v…) oder installiere es im System.".into()
 }
@@ -1012,6 +1152,8 @@ fn serve() {
         bw_child: None,
         bw_unlocked: None,
         bw_tmp: None,
+        bw_login: None,
+        bw_sso: None,
     };
     for mut rq in server.incoming_requests() {
         let r = handle(&mut st, &mut rq);
@@ -1021,6 +1163,10 @@ fn serve() {
         }
     }
     bw_relock(&mut st);
+    if let Some(mut c) = st.bw_login.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
     if let Some(mut c) = st.bw_child.take() {
         let _ = c.kill(); // selbst gestartetes bw serve nicht verwaist zurücklassen
         let _ = c.wait(); // erst warten, dann löschen (sonst hält bw den Ordner noch offen)
@@ -1053,6 +1199,8 @@ mod tests {
             bw_child: None,
             bw_unlocked: None,
             bw_tmp: None,
+            bw_login: None,
+            bw_sso: None,
         }
     }
     fn tmp() -> PathBuf {

@@ -175,7 +175,7 @@ function Export({ items, say }: { items: Item[]; say: (m: string) => void }) {
 }
 
 interface BwState { status?: string; email?: string; server?: string }
-interface BwCli { found: boolean; bundled: boolean; version: string | null; path: string; login?: string | null; email?: string | null }
+interface BwCli { found: boolean; bundled: boolean; version: string | null; path: string; login?: string | null; email?: string | null; sso?: string; sso_message?: string | null }
 
 /** Lokale Verbindung zum Bitwarden-CLI (`bw serve`): Einträge lesen und in die Importvorschau laden. Experimentell. */
 function BwConnect({ add, say }: { add: (l: Loaded) => void; say: (m: string) => void }) {
@@ -184,6 +184,8 @@ function BwConnect({ add, say }: { add: (l: Loaded) => void; say: (m: string) =>
   const [st, setSt] = useState<BwState | null>(null)
   const [pw, setPw] = useState('')
   const [cid, setCid] = useState(''); const [csec, setCsec] = useState(''); const [srv, setSrv] = useState('')
+  const [how, setHow] = useState<'apikey' | 'password' | 'sso'>('apikey')
+  const [mail, setMail] = useState(''); const [lpw, setLpw] = useState(''); const [meth, setMeth] = useState(''); const [code, setCode] = useState(''); const [org, setOrg] = useState('')
   const [msg, setMsg] = useState('')
   const [busy, setBusy] = useState(false)
   const call = async (op: string, extra: object = {}) => (await api('POST', `/api/bw/${op}`, JSON.stringify({ port: Number(port) || 8087, ...extra }))).json()
@@ -191,10 +193,20 @@ function BwConnect({ add, say }: { add: (l: Loaded) => void; say: (m: string) =>
   useEffect(() => { call('cli').then(setCli).catch(() => setCli(null)) }, []) // eslint-disable-line react-hooks/exhaustive-deps
   const check = () => guard(async () => { try { setSt(await call('status')) } catch (e) { setSt(null); throw e } })
   const start = () => guard(async () => { await call('start'); setSt(await call('status')) })
-  const login = () => guard(async () => {
-    const r = await call('login', { client_id: cid, client_secret: csec, server: srv }); setCsec('')
-    setMsg(r.ok ? '' : r.message || 'Anmeldung fehlgeschlagen'); if (r.ok) { say('Bei Bitwarden angemeldet'); setCli(await call('cli')) }
-  })
+  const afterLogin = async (r: { ok: boolean; message?: string }) => {
+    setMsg(r.ok ? '' : r.message || 'Anmeldung fehlgeschlagen')
+    if (r.ok) { say('Bei Bitwarden angemeldet'); setCli(await call('cli')) }
+  }
+  const login = () => guard(async () => { const r = await call('login', { client_id: cid, client_secret: csec, server: srv }); setCsec(''); await afterLogin(r) })
+  const loginPw = () => guard(async () => { const r = await call('login_password', { email: mail, password: lpw, method: meth, code, server: srv }); setLpw(''); await afterLogin(r) })
+  const loginSso = () => guard(async () => { await call('login_sso', { identifier: org, server: srv }); setCli(await call('cli')) })
+  const cancelSso = () => guard(async () => { await call('login_cancel'); setCli(await call('cli')) })
+  // SSO läuft im Browser: Status abfragen, bis es fertig ist
+  useEffect(() => {
+    if (cli?.sso !== 'running') return
+    const t = setInterval(() => { call('cli').then(c => { setCli(c); if (c.sso === 'done') say('Per SSO bei Bitwarden angemeldet') }).catch(() => {}) }, 2000)
+    return () => clearInterval(t)
+  }, [cli?.sso]) // eslint-disable-line react-hooks/exhaustive-deps
   const unlock = () => guard(async () => {
     const r = await call('unlock', { password: pw }); setPw('')
     if (!r.ok) setMsg(r.message || 'Entsperren fehlgeschlagen'); setSt(await call('status'))
@@ -213,16 +225,49 @@ function BwConnect({ add, say }: { add: (l: Loaded) => void; say: (m: string) =>
         <div className="notice"><Icon n="warn" s={16} /><span><b>Das Bitwarden-CLI fehlt.</b> Lege die offizielle Datei <code>bw</code> (Windows: <code>bw.exe</code>) in den Ordner <code>usbvault/tools/</code> neben dem Programm auf dem Stick. Quelle: <code>github.com/bitwarden/clients/releases</code> (Release <code>cli-v…</code>, Datei <code>bw-oss-linux-….zip</code> bzw. <code>bw-oss-windows-….zip</code>) oder installiere es im System. Dann diese Seite neu laden.</span></div>
       )}
       {cli?.found && <p className="small ok-t"><Icon n="check" s={14} /> Bitwarden-CLI {cli.version} {cli.bundled ? '(vom Stick)' : '(im System)'}</p>}
-      {cli?.found && <p className="small">{cli.login === 'unauthenticated' ? <><b className="warn-t" style={{ display: 'inline' }}>Noch nicht bei Bitwarden angemeldet.</b> Schritt 1: unten mit dem API-Schlüssel anmelden. Schritt 2: <code>bw serve</code> starten, entsperren, laden.</> : cli.login ? <>Angemeldet{cli.email ? <> als <b>{cli.email}</b></> : null}. Weiter mit <code>bw serve</code> starten, entsperren, laden.</> : null}</p>}
+      {cli?.found && <p className="small">{cli.login === 'unauthenticated' ? <><b className="warn-t" style={{ display: 'inline' }}>Noch nicht bei Bitwarden angemeldet.</b> Schritt 1: unten anmelden (API-Schlüssel, E-Mail + Passwort oder SSO). Schritt 2: <code>bw serve</code> starten, entsperren, laden.</> : cli.login ? <>Angemeldet{cli.email ? <> als <b>{cli.email}</b></> : null}. Weiter mit <code>bw serve</code> starten, entsperren, laden.</> : null}</p>}
       {cli?.found && (
         <details open={cli.login === 'unauthenticated' || undefined}>
-          <summary className="small">Anmelden mit API-Schlüssel (ohne Terminal)</summary>
+          <summary className="small">Bei Bitwarden anmelden (ohne Terminal)</summary>
           <div className="stack" style={{ marginTop: 10 }}>
-            <p className="mut small">Den persönlichen API-Schlüssel findest du in der Bitwarden-Web-App unter <b>Einstellungen → Sicherheit → Schlüssel → „API-Schlüssel anzeigen“</b> (englisch: Settings → Security → Keys → View API key). Dort wird dein Master-Passwort abgefragt. Du brauchst <code>client_id</code> (beginnt mit <code>user.</code>) und <code>client_secret</code>. Der Schlüssel ersetzt dein Master-Passwort nicht, das brauchst du danach zum Entsperren. Er funktioniert auch, wenn dein Konto FIDO2 oder Duo als Zwei-Faktor nutzt. Er wird nur für die Anmeldung an dein lokales <code>bw</code> übergeben. Der Anmeldezustand liegt in einem geschützten Temp-Ordner dieses Rechners (nicht auf dem Stick). Er wird beim Beenden gelöscht; nach einem Absturz räumt der nächste Start ihn weg. Du meldest dich bei jedem Start neu an. Bei einem EU-Konto: Server <code>https://vault.bitwarden.eu</code>.</p>
-            <input placeholder="client_id (user.…)" value={cid} onChange={e => setCid(e.target.value)} autoComplete="off" spellCheck={false} />
-            <input type="password" placeholder="client_secret" value={csec} onChange={e => setCsec(e.target.value)} autoComplete="off" />
+            <div className="tabs3" role="tablist" aria-label="Anmeldeart">
+              {([['apikey', 'API-Schlüssel'], ['password', 'E-Mail + Passwort'], ['sso', 'SSO']] as const).map(([k, l]) => (
+                <button key={k} role="tab" aria-selected={how === k} className={how === k ? 'on' : ''} onClick={() => { setHow(k); setMsg('') }}>{l}</button>
+              ))}
+            </div>
+            <p className="mut small">Der Anmeldezustand liegt in einem geschützten Temp-Ordner dieses Rechners (nicht auf dem Stick). Er wird beim Beenden gelöscht; nach einem Absturz räumt der nächste Start ihn weg. Du meldest dich bei jedem Start neu an. Bei einem EU-Konto: Server <code>https://vault.bitwarden.eu</code>.</p>
+            {how === 'apikey' && <>
+              <p className="mut small"><b>Empfohlen.</b> Den persönlichen API-Schlüssel findest du in der Bitwarden-Web-App unter <b>Einstellungen → Sicherheit → Schlüssel → „API-Schlüssel anzeigen“</b> (englisch: Settings → Security → Keys → View API key), dort wird dein Master-Passwort abgefragt. Du brauchst <code>client_id</code> (beginnt mit <code>user.</code>) und <code>client_secret</code>. Der Schlüssel ersetzt dein Master-Passwort nicht, das brauchst du danach zum Entsperren. Er funktioniert auch bei FIDO2 oder Duo als Zwei-Faktor.</p>
+              <input placeholder="client_id (user.…)" value={cid} onChange={e => setCid(e.target.value)} autoComplete="off" spellCheck={false} />
+              <input type="password" placeholder="client_secret" value={csec} onChange={e => setCsec(e.target.value)} autoComplete="off" />
+            </>}
+            {how === 'password' && <>
+              <p className="mut small">Anmeldung mit E-Mail-Adresse und Master-Passwort. Das Passwort geht nur über eine Umgebungsvariable an dein lokales <code>bw</code>, nie in die Befehlszeile. Hat dein Konto Zwei-Faktor, wähle die Art und gib den Code ein (FIDO2 und Duo kann das CLI nicht, nimm dafür den API-Schlüssel). Bei Bitwarden-Cloud kann eine Bestätigung neuer Geräte per E-Mail nötig sein, dann ist der API-Schlüssel der einfachere Weg.</p>
+              <input type="email" placeholder="E-Mail-Adresse" value={mail} onChange={e => setMail(e.target.value)} autoComplete="off" spellCheck={false} />
+              <input type="password" placeholder="Master-Passwort" value={lpw} onChange={e => setLpw(e.target.value)} autoComplete="off" />
+              <div className="grid2">
+                <label style={{ margin: 0 }}>Zwei-Faktor
+                  <select value={meth} onChange={e => setMeth(e.target.value)}>
+                    <option value="">Keiner</option><option value="0">Authenticator-App</option><option value="1">E-Mail-Code</option><option value="3">YubiKey (OTP)</option>
+                  </select></label>
+                {meth && <label style={{ margin: 0 }}>Code<input value={code} onChange={e => setCode(e.target.value.replace(/\s/g, ''))} inputMode="numeric" autoComplete="off" /></label>}
+              </div>
+              {meth === '1' && <p className="mut small">E-Mail-Code: Klicke zuerst ohne Code auf „Anmelden“. Bitwarden schickt den Code per E-Mail. Trage ihn dann ein und klicke erneut.</p>}
+            </>}
+            {how === 'sso' && <>
+              <p className="mut small">Anmeldung über deine Firma (Single Sign-On). <code>bw</code> öffnet dafür den Browser. Gib die Organisationskennung an, falls bekannt. Danach brauchst du zum Entsperren trotzdem dein Master-Passwort. Nicht möglich bei Konten, die über vertrauenswürdige Geräte beigetreten sind.</p>
+              <input placeholder="Organisationskennung (optional)" value={org} onChange={e => setOrg(e.target.value)} autoComplete="off" spellCheck={false} />
+              {cli.sso === 'running' && <p className="small"><b>Warte auf die Anmeldung im Browser …</b> Schließe sie dort ab.</p>}
+              {cli.sso === 'failed' && <div className="err" role="alert">SSO-Anmeldung nicht abgeschlossen{cli.sso_message ? `: ${cli.sso_message}` : ''}</div>}
+            </>}
             <input placeholder="Server (optional, z. B. https://vault.bitwarden.eu)" value={srv} onChange={e => setSrv(e.target.value)} autoComplete="off" spellCheck={false} />
-            <div><button className="btn" disabled={busy || !cid || !csec} onClick={login}>Anmelden</button></div>
+            <div className="row">
+              {how === 'apikey' && <button className="btn primary" disabled={busy || !cid || !csec} onClick={login}>Anmelden</button>}
+              {how === 'password' && <button className="btn primary" disabled={busy || !mail || !lpw} onClick={loginPw}>Anmelden</button>}
+              {how === 'sso' && (cli.sso === 'running'
+                ? <button className="btn" disabled={busy} onClick={cancelSso}>Abbrechen</button>
+                : <button className="btn primary" disabled={busy} onClick={loginSso}>Mit SSO anmelden</button>)}
+            </div>
           </div>
         </details>
       )}

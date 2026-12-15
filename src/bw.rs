@@ -53,6 +53,28 @@ pub fn valid_server(s: &str) -> bool {
         && !s.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// E-Mail-Adresse für `bw login <email>`: keine Leerzeichen/Steuerzeichen, kein führendes '-' (Argument-Einschleusung).
+pub fn valid_email(s: &str) -> bool {
+    s.len() < 200
+        && s.contains('@')
+        && !s.starts_with('-')
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+/// Zwei-Faktor-Art: leer = keine, 0 = Authenticator-App, 1 = E-Mail, 3 = YubiKey (FIDO2/Duo kann das CLI nicht, dafür gibt es den API-Schlüssel).
+pub fn valid_method(s: &str) -> bool {
+    s.is_empty() || ["0", "1", "3"].contains(&s)
+}
+pub fn valid_code(s: &str) -> bool {
+    s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric())
+}
+/// SSO-Organisationskennung (leer = bw fragt nicht nach, nutzt die gespeicherte).
+pub fn valid_identifier(s: &str) -> bool {
+    s.len() <= 100
+        && !s.starts_with('-')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
 const MAX_RESPONSE: usize = 64 << 20;
 
 /// Nur unprivilegierte Ports (kein Zugriff auf Systemdienste).
@@ -165,6 +187,35 @@ mod tests {
                 && !valid_server("https://a b")
                 && !valid_server("https://x\n--evil")
                 && !valid_server("http://evil.example")
+        );
+    }
+
+    #[test]
+    fn login_inputs_are_validated() {
+        assert!(
+            valid_email("a@b.de")
+                && !valid_email("ab.de")
+                && !valid_email("-x@b.de")
+                && !valid_email("a b@c.de")
+                && !valid_email("a@b\n.de")
+        );
+        assert!(
+            valid_method("")
+                && valid_method("0")
+                && valid_method("1")
+                && valid_method("3")
+                && !valid_method("2")
+                && !valid_method("1 --evil")
+        );
+        assert!(
+            valid_code("") && valid_code("249213") && !valid_code("12 34") && !valid_code("--x")
+        );
+        assert!(
+            valid_identifier("")
+                && valid_identifier("meine-firma_1")
+                && !valid_identifier("-evil")
+                && !valid_identifier("a b")
+                && !valid_identifier("a/b")
         );
     }
 
