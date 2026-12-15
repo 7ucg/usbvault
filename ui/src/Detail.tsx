@@ -1,14 +1,18 @@
+import qrcode from 'qrcode-generator'
 import { useEffect, useState } from 'react'
 import Icon from './Icon'
 import { Meter } from './Screens'
-import { api, ext, fmtSize, genPassword, kindMeta, tagsOf, totpCode, type Item } from './lib'
+import { api, cardBrand, changed, ext, fmtDate, fmtSize, genPassword, groupCard, kindMeta, luhn, relTime, tagsOf, totpCode, type Item } from './lib'
 
 interface Props {
   item: Item
   reload: () => Promise<void>
-  say: (m: string) => void
+  say: (m: string, action?: { label: string; run: () => void }) => void
   copy: (v: string, what: string) => void
-  onGone: () => void
+  onDelete: (id: string) => void
+  onRestore: (id: string) => void
+  onPurge: (id: string) => void
+  onDirty: (dirty: boolean) => void
   onBack: () => void
 }
 
@@ -18,6 +22,11 @@ function Field({ label, value, onChange, copy, what, secret, mono, placeholder, 
   secret?: boolean; mono?: boolean; placeholder?: string; open?: string
 }) {
   const [show, setShow] = useState(false)
+  useEffect(() => { // aufgedecktes Geheimnis nach 20 s wieder verbergen
+    if (!show) return
+    const t = setTimeout(() => setShow(false), 20_000)
+    return () => clearTimeout(t)
+  }, [show])
   return (
     <label>{label}
       <span className="inline">
@@ -31,7 +40,7 @@ function Field({ label, value, onChange, copy, what, secret, mono, placeholder, 
   )
 }
 
-export default function Detail({ item, reload, say, copy, onGone, onBack }: Props) {
+export default function Detail({ item, reload, say, copy, onDelete, onRestore, onPurge, onDirty, onBack }: Props) {
   const [f, setF] = useState(item)
   const [text, setText] = useState<string | null>(null)
   const [orig, setOrig] = useState('')
@@ -55,14 +64,17 @@ export default function Detail({ item, reload, say, copy, onGone, onBack }: Prop
     if (text !== null && text !== orig) { await api('PUT', src, text); setOrig(text) }
     await reload(); say('Gespeichert')
   }
-  async function del() {
-    if (!confirm(`„${item.name}“ endgültig löschen?`)) return
-    await api('DELETE', `/api/item/${item.id}`); onGone(); await reload()
-  }
   function download(blob: Blob, name: string) {
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click()
     setTimeout(() => URL.revokeObjectURL(a.href), 5000)
   }
+  const trashed = item.deleted > 0
+  useEffect(() => { onDirty(dirty && !trashed) }, [dirty, trashed]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => onDirty(false), []) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { // Strg/⌘+S speichert
+    const h = (e: KeyboardEvent) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); if (dirty && !trashed) save() } }
+    addEventListener('keydown', h); return () => removeEventListener('keydown', h)
+  }) // eslint-disable-line react-hooks/exhaustive-deps
   const toggleFav = async () => { set('fav', !f.fav); await save({ fav: !f.fav }) }
   const vpnExt = ex('protocol') === 'openvpn' ? '.ovpn' : '.conf'
 
@@ -74,10 +86,14 @@ export default function Detail({ item, reload, say, copy, onGone, onBack }: Prop
       <header className="dhead">
         <button className="btn icon back" onClick={onBack} aria-label="Zurück"><Icon n="back" /></button>
         <span className={`ico k-${item.kind}`}><Icon n={meta.icon} /></span>
-        <div className="grow"><h2>{item.name}</h2><small className="mut">{sub} · {new Date(item.ts * 1000).toLocaleDateString('de-DE')}</small></div>
+        <div className="grow"><h2>{item.name}</h2><small className="mut" title={`erstellt ${fmtDate(item.ts)} · geändert ${fmtDate(changed(item))}`}>{sub} · geändert {relTime(changed(item))}</small></div>
         <button className={`btn icon ${f.fav ? 'on' : ''}`} onClick={toggleFav} aria-label="Favorit" aria-pressed={f.fav}><Icon n="star" fill={f.fav} /></button>
       </header>
 
+      {trashed && (
+        <div className="notice bad"><Icon n="trash" s={16} /><span><b>Dieser Eintrag liegt im Papierkorb</b> (gelöscht {fmtDate(item.deleted)}). Er wird am {fmtDate(item.deleted + 30 * 86400)} endgültig entfernt.</span></div>
+      )}
+      <fieldset disabled={trashed} className="plain">
       <label>Name<input value={f.name} onChange={e => set('name', e.target.value)} /></label>
 
       {(hasPw || item.kind === 'app') && <>
@@ -163,20 +179,64 @@ export default function Detail({ item, reload, say, copy, onGone, onBack }: Prop
         <label>Notiz<textarea rows={2} value={f.note} onChange={e => set('note', e.target.value)} /></label>
       </>}
 
+      {item.kind === 'card' && <>
+        <Field label="Karteninhaber" value={ex('holder')} onChange={v => setEx('holder', v)} copy={copy} what="Karteninhaber" />
+        <Field label="Kartennummer" value={ex('number')} onChange={v => setEx('number', v)} copy={(v, w) => copy(v.replace(/\D/g, ''), w)} what="Kartennummer" secret mono />
+        {ex('number') && (
+          <p className="small" style={{ margin: '6px 0 0' }}>
+            <span className="mono">{groupCard(ex('number'))}</span> · {cardBrand(ex('number')) || 'Marke unbekannt'} · {luhn(ex('number')) ? <span className="ok-t">Prüfziffer gültig</span> : <span className="warn-t" style={{ display: 'inline' }}>Prüfziffer ungültig (Tippfehler?)</span>}
+          </p>
+        )}
+        <div className="grid2">
+          <label>Ablauf Monat<input value={ex('exp_month')} onChange={e => setEx('exp_month', e.target.value.replace(/\D/g, '').slice(0, 2))} inputMode="numeric" placeholder="MM" /></label>
+          <label>Ablauf Jahr<input value={ex('exp_year')} onChange={e => setEx('exp_year', e.target.value.replace(/\D/g, '').slice(0, 4))} inputMode="numeric" placeholder="JJJJ" /></label>
+        </div>
+        <div className="grid2">
+          <Field label="Sicherheitscode (CVV)" value={ex('code')} onChange={v => setEx('code', v)} copy={copy} what="CVV" secret />
+          <Field label="PIN" value={ex('pin')} onChange={v => setEx('pin', v)} copy={copy} what="PIN" secret />
+        </div>
+        <label>Notiz<textarea rows={3} value={f.note} onChange={e => set('note', e.target.value)} /></label>
+      </>}
+
+      {item.kind === 'wifi' && <>
+        <Field label="Netzwerkname (SSID)" value={f.user} onChange={v => set('user', v)} copy={copy} what="SSID" />
+        <Field label="WLAN-Passwort" value={f.secret} onChange={v => set('secret', v)} copy={copy} what="WLAN-Passwort" secret />
+        <div className="grid2">
+          <label>Sicherheit
+            <select value={ex('security') || 'WPA'} onChange={e => setEx('security', e.target.value)}>
+              <option value="WPA">WPA/WPA2/WPA3</option><option value="WEP">WEP</option><option value="nopass">Offen (kein Passwort)</option>
+            </select></label>
+          <label className="check" style={{ alignSelf: 'end' }}><input type="checkbox" checked={ex('hidden') === 'true'} onChange={e => setEx('hidden', String(e.target.checked))} /> Verstecktes Netzwerk</label>
+        </div>
+        {f.user && <WifiQr ssid={f.user} pw={f.secret} sec={ex('security') || 'WPA'} hidden={ex('hidden') === 'true'} />}
+        <label>Notiz<textarea rows={2} value={f.note} onChange={e => set('note', e.target.value)} /></label>
+      </>}
+
       {item.kind === 'text' && <label>Inhalt<textarea className="big mono" value={text ?? ''} onChange={e => setText(e.target.value)} disabled={text === null} /></label>}
       {item.kind === 'file' && <Preview name={item.name} src={src} />}
 
+      {['password', 'app', 'wifi'].includes(item.kind) && item.history?.length > 0 && <History item={item} copy={copy} restore={s => set('secret', s)} />}
       <label>Tags (Komma-getrennt)<input value={f.tags} onChange={e => set('tags', e.target.value)} placeholder="arbeit, bank, privat" /></label>
       {tagsOf(f.tags).length > 0 && <div className="chips">{tagsOf(f.tags).map(t => <span key={t} className="chip">{t}</span>)}</div>}
 
-      <div className="actions">
-        <button className="btn primary" disabled={!dirty} onClick={() => save()}>Speichern</button>
-        {item.kind === 'file' && <button className="btn" onClick={async () => download(await (await api('GET', src)).blob(), item.name)}><Icon n="download" s={16} /> Herunterladen</button>}
-        {item.kind === 'vpn' && <button className="btn" onClick={() => download(new Blob([text ?? ''], { type: 'text/plain' }), item.name.replace(/\.[^.]+$/, '') + vpnExt)}><Icon n="download" s={16} /> Als Datei speichern</button>}
-        {(item.kind === 'text' || item.kind === 'vpn') && <button className="btn" onClick={() => copy(text ?? '', item.kind === 'vpn' ? 'Konfiguration' : 'Text')}><Icon n="copy" s={16} /> Kopieren</button>}
-        <span className="grow" />
-        <button className="btn danger" onClick={del}><Icon n="trash" s={16} /> Löschen</button>
-      </div>
+      </fieldset>
+
+      {trashed ? (
+        <div className="actions">
+          <button className="btn primary" onClick={() => onRestore(item.id)}><Icon n="undo" s={16} /> Wiederherstellen</button>
+          <span className="grow" />
+          <button className="btn danger" onClick={() => { if (confirm(`„${item.name}“ endgültig löschen? Das lässt sich nicht rückgängig machen.`)) onPurge(item.id) }}><Icon n="trash" s={16} /> Endgültig löschen</button>
+        </div>
+      ) : (
+        <div className="actions">
+          <button className="btn primary" disabled={!dirty} onClick={() => save()} title="Strg/⌘ + S">Speichern</button>
+          {item.kind === 'file' && <button className="btn" onClick={async () => download(await (await api('GET', src)).blob(), item.name)}><Icon n="download" s={16} /> Herunterladen</button>}
+          {item.kind === 'vpn' && <button className="btn" onClick={() => download(new Blob([text ?? ''], { type: 'text/plain' }), item.name.replace(/\.[^.]+$/, '') + vpnExt)}><Icon n="download" s={16} /> Als Datei speichern</button>}
+          {(item.kind === 'text' || item.kind === 'vpn') && <button className="btn" onClick={() => copy(text ?? '', item.kind === 'vpn' ? 'Konfiguration' : 'Text')}><Icon n="copy" s={16} /> Kopieren</button>}
+          <span className="grow" />
+          <button className="btn danger" onClick={() => onDelete(item.id)}><Icon n="trash" s={16} /> In den Papierkorb</button>
+        </div>
+      )}
     </div>
   )
 }
@@ -215,4 +275,41 @@ function Preview({ name, src }: { name: string; src: string }) {
   if (['mp4', 'webm'].includes(e)) return <video className="preview" controls src={src} />
   if (['mp3', 'ogg', 'wav'].includes(e)) return <audio className="preview" controls src={src} />
   return <p className="mut">Keine Vorschau für <code>.{e || 'datei'}</code>. Zum Öffnen herunterladen.</p>
+}
+
+/** QR-Code zum Teilen eines WLANs (Handy-Kamera → verbinden). Wird lokal im Browser erzeugt. */
+function WifiQr({ ssid, pw, sec, hidden }: { ssid: string; pw: string; sec: string; hidden: boolean }) {
+  const esc = (s: string) => s.replace(/([\\;,:"])/g, '\\$1')
+  const payload = `WIFI:T:${sec};S:${esc(ssid)};${sec === 'nopass' ? '' : `P:${esc(pw)};`}H:${hidden};;`
+  let svg = ''
+  try { const q = qrcode(0, 'M'); q.addData(payload); q.make(); svg = q.createSvgTag({ cellSize: 4, margin: 2, scalable: true }) } catch { /* zu lang */ }
+  return svg ? (
+    <div className="qrbox">
+      <div className="qr" aria-label={`QR-Code für WLAN ${ssid}`} dangerouslySetInnerHTML={{ __html: svg }} />
+      <p className="mut small">Mit der Kamera-App scannen, um dem Netzwerk beizutreten. Der Code enthält das Passwort, zeige ihn nur Vertrauten.</p>
+    </div>
+  ) : <p className="mut small">QR-Code nicht möglich (Daten zu lang).</p>
+}
+
+/** Frühere Werte des Geheimnisses (neueste zuerst). */
+function History({ item, copy, restore }: { item: Item; copy: (v: string, w: string) => void; restore: (s: string) => void }) {
+  const [shown, setShown] = useState<number | null>(null)
+  const list = [...item.history].reverse()
+  return (
+    <details className="hist">
+      <summary><Icon n="history" s={15} /> Verlauf ({list.length})</summary>
+      <ul>
+        {list.map((h, i) => (
+          <li key={h.ts + ':' + i}>
+            <span className="mut small">{fmtDate(h.ts)}</span>
+            <code className="mono">{shown === i ? h.secret : '••••••••••'}</code>
+            <button type="button" className="btn icon" onClick={() => setShown(shown === i ? null : i)} aria-label="Anzeigen"><Icon n={shown === i ? 'eyeoff' : 'eye'} s={15} /></button>
+            <button type="button" className="btn icon" onClick={() => copy(h.secret, 'Früheres Passwort')} aria-label="Kopieren"><Icon n="copy" s={15} /></button>
+            <button type="button" className="btn" onClick={() => restore(h.secret)}>Wieder einsetzen</button>
+          </li>
+        ))}
+      </ul>
+      <p className="mut small">Zum Übernehmen „Wieder einsetzen“ und dann speichern.</p>
+    </details>
+  )
 }

@@ -319,6 +319,7 @@ impl St {
             return false;
         }
         self.rewrap(&vk, new, h.rec_wrap);
+        self.sync_backup_headers();
         true
     }
 
@@ -343,6 +344,7 @@ impl St {
             return false;
         }
         self.rewrap(&vk, new_pw, h.rec_wrap);
+        self.sync_backup_headers();
         true
     }
 }
@@ -434,7 +436,27 @@ impl St {
         let rk = rand_bytes::<32>();
         h.rec_wrap = hex::encode(seal(&rk, "vk-rec", &vk));
         self.write_header(&h);
+        self.sync_backup_headers();
         Some(hex::encode(rk))
+    }
+
+    /// Schreibt die aktuelle Schlüssel-Hülle (vault.json) in alle Sicherungen auf dem Stick: so bleiben alte Passwörter/Recovery-Keys
+    /// nicht über alte Sicherungen gültig. Kopien, die außerhalb des Sticks liegen, lassen sich damit nicht zurückrufen.
+    fn sync_backup_headers(&self) {
+        let Ok(h) = fs::read(hdr_name(&self.dir)) else {
+            return;
+        };
+        for e in fs::read_dir(self.backups_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if valid_backup_name(&e.file_name().to_string_lossy()).is_some()
+                && e.path().join("vault.json").exists()
+            {
+                let _ = fs::write(e.path().join("vault.json"), &h);
+            }
+        }
     }
 
     fn backups_dir(&self) -> PathBuf {
@@ -1748,6 +1770,23 @@ mod tests {
         assert!(
             mk(&dir).unlock("master-pw-1"),
             "Passwort/Header bleiben unverändert"
+        );
+        // Header in Sicherungen folgt Passwort-/Recovery-Änderungen (kein Weiterleben alter Schlüssel-Hüllen)
+        let newrec = a.rotate_recovery("master-pw-1").unwrap();
+        assert!(a.change_password("master-pw-1", "zweites-pw-123"));
+        let cur = fs::read(dir.join("vault.json")).unwrap();
+        for b in a.list_backups() {
+            let n = b["name"].as_str().unwrap();
+            assert_eq!(
+                fs::read(a.backups_dir().join(n).join("vault.json")).unwrap(),
+                cur,
+                "{n}"
+            );
+        }
+        assert!(
+            mk(&dir).unlock("zweites-pw-123")
+                && !mk(&dir).unlock("master-pw-1")
+                && !newrec.is_empty()
         );
         for bad in [
             "../vault",

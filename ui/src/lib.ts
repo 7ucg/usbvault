@@ -1,7 +1,8 @@
-export type Kind = 'password' | 'text' | 'file' | 'passkey' | 'vpn' | 'totp' | 'app' | 'bitwarden'
+export type Kind = 'password' | 'text' | 'file' | 'passkey' | 'vpn' | 'totp' | 'app' | 'bitwarden' | 'card' | 'wifi'
 export interface Item {
   id: string; kind: Kind; name: string; user: string; secret: string; url: string
   note: string; tags: string; totp: string; fav: boolean; extra: Record<string, string>; size: number; stored: number; ts: number
+  mtime: number; deleted: number; history: { ts: number; secret: string }[]
 }
 export interface Info { cipher: string; kdf: string | null; items: number; orig: number; stored: number }
 
@@ -57,6 +58,8 @@ export const KINDS: { kind: Kind; label: string; plural: string; icon: string; b
   { kind: 'totp', label: 'Authenticator', plural: 'Authenticator', icon: 'clock' },
   { kind: 'passkey', label: 'Passkey', plural: 'Passkeys', icon: 'passkey' },
   { kind: 'vpn', label: 'VPN', plural: 'VPN', icon: 'globe', blob: true },
+  { kind: 'card', label: 'Karte', plural: 'Karten', icon: 'card' },
+  { kind: 'wifi', label: 'WLAN', plural: 'WLAN', icon: 'wifi' },
   { kind: 'app', label: 'Anwendung', plural: 'Anwendungen', icon: 'box' },
   { kind: 'bitwarden', label: 'Bitwarden-Zugang', plural: 'Bitwarden-Zugänge', icon: 'link' },
   { kind: 'text', label: 'Notiz', plural: 'Notizen', icon: 'note', blob: true },
@@ -81,3 +84,41 @@ export function detectDevice(): Device {
   const mobile = os === 'android' || os === 'ios'
   return { os, mobile, label, mod: os === 'macos' || os === 'ios' ? '⌘' : 'Strg', files: { windows: 'Explorer', macos: 'Finder', linux: 'Dateimanager', android: 'Dateien-App', ios: 'Dateien-App', other: 'Dateimanager' }[os] }
 }
+
+// ---- Datum/Zeit ----
+const rtf = new Intl.RelativeTimeFormat('de', { numeric: 'auto' })
+export function relTime(sec: number) {
+  if (!sec) return '—'
+  const d = sec - Date.now() / 1000
+  const a = Math.abs(d)
+  const [v, u]: [number, Intl.RelativeTimeFormatUnit] = a < 60 ? [d, 'second'] : a < 3600 ? [d / 60, 'minute'] : a < 86400 ? [d / 3600, 'hour'] : a < 2592000 ? [d / 86400, 'day'] : a < 31536000 ? [d / 2592000, 'month'] : [d / 31536000, 'year']
+  return rtf.format(Math.round(v), u)
+}
+export const fmtDate = (sec: number) => (sec ? new Date(sec * 1000).toLocaleString('de-DE', { dateStyle: 'medium', timeStyle: 'short' }) : '—')
+export const changed = (i: Item) => i.mtime || i.ts
+
+// ---- Gesundheit eines Eintrags (Hinweise in Liste und Übersicht) ----
+export interface Health { weak: boolean; reused: boolean; old: boolean }
+const hasPw = (i: Item) => (i.kind === 'password' || i.kind === 'app' || i.kind === 'wifi') && !!i.secret
+export function healthMap(items: Item[]): Map<string, Health> {
+  const active = items.filter(i => !i.deleted && hasPw(i))
+  const count = new Map<string, number>()
+  active.forEach(i => count.set(i.secret, (count.get(i.secret) ?? 0) + 1))
+  const now = Date.now() / 1000
+  return new Map(active.map(i => [i.id, {
+    weak: strength(i.secret).score < 0.4,
+    reused: (count.get(i.secret) ?? 0) > 1,
+    old: i.kind === 'password' && now - changed(i) > 365 * 86400,
+  }]))
+}
+
+// ---- Karten ----
+export const cardBrand = (n: string) => { const d = n.replace(/\D/g, ''); return /^4/.test(d) ? 'Visa' : /^(5[1-5]|2[2-7])/.test(d) ? 'Mastercard' : /^3[47]/.test(d) ? 'American Express' : /^6(011|5)/.test(d) ? 'Discover' : '' }
+export function luhn(n: string) {
+  const d = n.replace(/\D/g, '')
+  if (d.length < 12) return false
+  let sum = 0, alt = false
+  for (let i = d.length - 1; i >= 0; i--) { let x = +d[i]; if (alt) { x *= 2; if (x > 9) x -= 9 } sum += x; alt = !alt }
+  return sum % 10 === 0
+}
+export const groupCard = (n: string) => n.replace(/\D/g, '').replace(/(.{4})/g, '$1 ').trim()

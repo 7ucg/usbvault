@@ -13,6 +13,7 @@ export default function Import({ items, reload, say, openAudit }: { items: Item[
   const [loaded, setLoaded] = useState<Loaded[]>([])
   const [skipDup, setSkipDup] = useState(true)
   const [useTags, setUseTags] = useState(true)
+  const [mark, setMark] = useState(true)
   const [busy, setBusy] = useState(false)
   const [done, setDone] = useState<{ n: number; skipped: number } | null>(null)
   const [over, setOver] = useState(false)
@@ -47,7 +48,8 @@ export default function Import({ items, reload, say, openAudit }: { items: Item[
     setBusy(true)
     try {
       for (let i = 0; i < todo.length; i += 500) {
-        const chunk = todo.slice(i, i + 500).map(t => ({ ...t, tags: useTags ? t.tags : '' }))
+        const stamp = `import-${new Date().toISOString().slice(0, 10)}`
+        const chunk = todo.slice(i, i + 500).map(t => ({ ...t, tags: [useTags ? t.tags : '', mark ? stamp : ''].filter(Boolean).join(', ') }))
         await api('POST', '/api/items', JSON.stringify(chunk))
       }
       await reload()
@@ -114,6 +116,7 @@ export default function Import({ items, reload, say, openAudit }: { items: Item[
           {plan.length > 8 && <p className="mut small">… und {plan.length - 8} weitere</p>}
           <label className="check"><input type="checkbox" checked={skipDup} onChange={e => setSkipDup(e.target.checked)} /> Duplikate überspringen ({dups} gefunden)</label>
           <label className="check"><input type="checkbox" checked={useTags} onChange={e => setUseTags(e.target.checked)} /> Ordner/Gruppen als Tags übernehmen</label>
+          <label className="check"><input type="checkbox" checked={mark} onChange={e => setMark(e.target.checked)} /> Import markieren (Tag <code>import-Datum</code>), damit er sich rückgängig machen lässt</label>
           <div className="actions" style={{ marginTop: 6 }}>
             <button className="btn primary" disabled={busy || todo.length === 0} onClick={run}>
               {busy ? 'Importiere …' : `${todo.length} Einträge importieren`}{!busy && notes > 0 ? ` (${logins} Zugänge, ${notes} Notizen/VPN)` : ''}
@@ -122,6 +125,7 @@ export default function Import({ items, reload, say, openAudit }: { items: Item[
           </div>
         </section>
       )}
+      <Undo items={items} reload={reload} say={say} />
       <Export items={items} say={say} />
     </div>
   )
@@ -346,6 +350,36 @@ function BwConnect({ add, say, items, reload }: { add: (l: Loaded) => void; say:
       )}
       {msg && <div className="err" role="alert">{msg}</div>}
       {st?.status === 'unlocked' && <div><button className="btn primary" disabled={busy} onClick={pull}>{busy ? 'Lade …' : 'Tresor aus Bitwarden laden'}</button></div>}
+    </section>
+  )
+}
+
+/** Frühere Importe (Tag import-…) in den Papierkorb zurückholen. */
+function Undo({ items, reload, say }: { items: Item[]; reload: () => Promise<void>; say: (m: string, a?: { label: string; run: () => void }) => void }) {
+  const [busy, setBusy] = useState(false)
+  const groups = useMemo(() => {
+    const m = new Map<string, Item[]>()
+    items.forEach(i => i.tags.split(',').map(t => t.trim()).filter(t => t.startsWith('import-')).forEach(t => m.set(t, [...(m.get(t) ?? []), i])))
+    return [...m.entries()].sort((a, b) => b[0].localeCompare(a[0])).slice(0, 5)
+  }, [items])
+  if (!groups.length) return null
+  async function undo(tag: string, list: Item[]) {
+    if (!confirm(`${list.length} Einträge dieses Imports in den Papierkorb verschieben? Du kannst sie dort wiederherstellen.`)) return
+    setBusy(true)
+    try { for (const it of list) await api('DELETE', `/api/item/${it.id}`); await reload(); say(`${list.length} Einträge in den Papierkorb verschoben (${tag})`) }
+    catch (e) { say('Fehlgeschlagen: ' + (e as Error).message) }
+    setBusy(false)
+  }
+  return (
+    <section className="card">
+      <h3><Icon n="undo" s={16} /> Importe rückgängig machen</h3>
+      <p className="mut small">Importierte Einträge tragen den Tag <code>import-Datum</code>. Hier holst du einen ganzen Import wieder aus dem Tresor (er landet im Papierkorb).</p>
+      {groups.map(([tag, list]) => (
+        <div key={tag} className="line" style={{ cursor: 'default' }}>
+          <Icon n="tag" s={15} /> <span><b style={{ fontWeight: 600 }}>{tag}</b> <small className="mut">· {list.length} Einträge</small></span>
+          <button className="btn danger" style={{ marginLeft: 'auto' }} disabled={busy} onClick={() => undo(tag, list)}>Rückgängig</button>
+        </div>
+      ))}
     </section>
   )
 }

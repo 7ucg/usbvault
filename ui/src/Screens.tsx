@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import Icon from './Icon'
 import StickSetup from './StickSetup'
-import { api, fmtSize, getJson, strength, type Device, type Info, type Item } from './lib'
+import type { Backup } from './Home'
+import { api, fmtDate, fmtSize, getJson, relTime, strength, type Device, type Info, type Item } from './lib'
 
 export interface Prefs { theme: 'auto' | 'dark' | 'light'; idle: number; clip: number }
 
@@ -99,7 +100,7 @@ export function Auth({ exists, legacy, dir, drive, onDone, onQuit }: { exists: b
   )
 }
 
-function RecoveryKey({ rk, onDone }: { rk: string; onDone: () => void }) {
+export function RecoveryKey({ rk, onDone, renewed }: { rk: string; onDone: () => void; renewed?: boolean }) {
   const [ok, setOk] = useState(false)
   const grouped = rk.match(/.{8}/g)!.join('-')
   const download = () => {
@@ -110,20 +111,27 @@ function RecoveryKey({ rk, onDone }: { rk: string; onDone: () => void }) {
   return (
     <div className="auth"><div className="auth-card wide">
       <Brand size={44} />
-      <h1>Dein Recovery-Key</h1>
-      <p className="mut">Mit diesem Schlüssel kommst du in den Tresor, falls du das Master-Passwort vergisst. Er wird <b>nur jetzt einmal</b> angezeigt. Bewahre ihn getrennt vom Stick auf (Papier, anderer Passwortmanager).</p>
+      <h1>{renewed ? 'Dein neuer Recovery-Key' : 'Dein Recovery-Key'}</h1>
+      <p className="mut">Mit diesem Schlüssel kommst du in den Tresor, falls du das Master-Passwort vergisst. Er wird <b>nur jetzt einmal</b> angezeigt.{renewed && <> Der <b>alte Key ist ungültig</b> (auch in den Sicherungen auf dem Stick). Kopien des alten Keys oder von alten Tresor-Kopien außerhalb des Sticks lassen sich nicht zurückrufen.</>} Bewahre ihn getrennt vom Stick auf (Papier, anderer Passwortmanager).</p>
       <div className="rk">{grouped.split('-').map((g, i) => <span key={i}>{g}</span>)}</div>
       <div className="row">
         <button className="btn" onClick={() => navigator.clipboard.writeText(grouped)}><Icon n="copy" s={16} /> Kopieren</button>
         <button className="btn" onClick={download}><Icon n="download" s={16} /> Als Datei speichern</button>
       </div>
       <label className="check"><input type="checkbox" checked={ok} onChange={e => setOk(e.target.checked)} /> Ich habe den Recovery-Key sicher gespeichert.</label>
-      <button className="btn primary big" disabled={!ok} onClick={onDone}>Weiter zum Tresor</button>
+      <button className="btn primary big" disabled={!ok} onClick={onDone}>{renewed ? 'Fertig' : 'Weiter zum Tresor'}</button>
     </div></div>
   )
 }
 
-export function Settings({ prefs, setPrefs, say, dir, drive, platform, device }: { prefs: Prefs; setPrefs: (p: Prefs) => void; say: (m: string) => void; dir: string; drive: DriveInfo; platform: Platform; device: Device }) {
+export function Settings({ prefs, setPrefs, say, dir, drive, platform, device, reload }: { prefs: Prefs; setPrefs: (p: Prefs) => void; say: (m: string) => void; dir: string; drive: DriveInfo; platform: Platform; device: Device; reload: () => Promise<void> }) {
+  const [newKey, setNewKey] = useState<string | null>(null)
+  const [rpw, setRpw] = useState(''); const [rerr, setRerr] = useState('')
+  async function rotate(e: React.FormEvent) {
+    e.preventDefault(); setRerr('')
+    try { const r = await (await api('POST', '/api/recovery/rotate', JSON.stringify({ a: rpw }))).json(); setRpw(''); setNewKey(r.recovery) }
+    catch { setRerr('Master-Passwort falsch.') }
+  }
   const [info, setInfo] = useState<Info | null>(null)
   const [old, setOld] = useState(''); const [nw, setNw] = useState(''); const [nw2, setNw2] = useState(''); const [err, setErr] = useState('')
   useEffect(() => { getJson<Info>('/api/info').then(setInfo) }, [])
@@ -171,6 +179,16 @@ export function Settings({ prefs, setPrefs, say, dir, drive, platform, device }:
         <p className="mut small">Deine Daten bleiben unverändert verschlüsselt. Nur der Schlüssel wird neu verpackt, der Recovery-Key bleibt gültig.</p>
       </section>
       <section className="card">
+        <h3><Icon n="key" s={16} /> Recovery-Key erneuern</h3>
+        <p className="mut small">Der Recovery-Key öffnet deinen Tresor, falls du das Master-Passwort vergisst. Er wird nur einmal angezeigt. Hast du ihn nicht gesichert oder ist er in falsche Hände geraten, erzeuge hier einen neuen. Der alte wird ungültig, auch in den Sicherungen auf dem Stick. Deine Daten bleiben unverändert.</p>
+        <form onSubmit={rotate} className="stack">
+          <input type="password" placeholder="Master-Passwort zur Bestätigung" value={rpw} onChange={e => setRpw(e.target.value)} autoComplete="off" />
+          <div className="err" role="alert">{rerr}</div>
+          <div><button className="btn" disabled={!rpw}>Neuen Recovery-Key erzeugen</button></div>
+        </form>
+      </section>
+      <Backups say={say} reload={reload} />
+      <section className="card">
         <h3><Icon n="gear" s={16} /> Darstellung & Sicherheit</h3>
         <div className="grid2">
           <label>Design
@@ -187,7 +205,37 @@ export function Settings({ prefs, setPrefs, say, dir, drive, platform, device }:
             </select></label>
         </div>
       </section>
+      {newKey && <div className="overlay" style={{ alignContent: 'center', padding: 16 }}><RecoveryKey rk={newKey} renewed onDone={() => { setNewKey(null); say('Recovery-Key erneuert') }} /></div>}
     </div>
+  )
+}
+
+/** Sicherungen: Kopien der verschlüsselten Tresor-Dateien auf dem Stick (Ordner backups/). */
+function Backups({ say, reload }: { say: (m: string) => void; reload: () => Promise<void> }) {
+  const [list, setList] = useState<Backup[] | null>(null)
+  const [busy, setBusy] = useState(false)
+  const refresh = () => getJson<Backup[]>('/api/backups').then(setList).catch(() => setList([]))
+  useEffect(() => { refresh() }, [])
+  async function run(f: () => Promise<void>) { setBusy(true); try { await f() } catch (e) { say('Fehlgeschlagen: ' + (e as Error).message) } setBusy(false); refresh() }
+  const create = () => run(async () => { const r = await (await api('POST', '/api/backup')).json(); say(`Sicherung erstellt (${r.files} Dateien, ${fmtSize(r.bytes)})`) })
+  const restore = (b: Backup) => confirm(`Sicherung vom ${fmtDate(b.ts)} zurückspielen? Der aktuelle Stand wird vorher selbst gesichert.`) && run(async () => { await api('POST', `/api/backups/${b.name}/restore`); await reload(); say('Sicherung zurückgespielt') })
+  const del = (b: Backup) => confirm(`Sicherung vom ${fmtDate(b.ts)} löschen?`) && run(async () => { await api('DELETE', `/api/backups/${b.name}`) })
+  return (
+    <section className="card">
+      <h3><Icon n="archive" s={16} /> Sicherungen</h3>
+      <p className="mut small">Eine Sicherung kopiert die bereits verschlüsselten Tresor-Dateien in den Ordner <code>backups</code> neben dem Tresor. Sie schützt vor versehentlichem Löschen oder Beschädigung, <b>nicht vor dem Verlust des Sticks</b>. Kopiere den Ordner deshalb zusätzlich auf einen anderen Datenträger. Beim Zurückspielen bleibt dein Master-Passwort unverändert.</p>
+      <div><button className="btn primary" disabled={busy} onClick={create}>{busy ? 'Bitte warten …' : 'Jetzt sichern'}</button></div>
+      {list && list.length === 0 && <p className="mut small">Noch keine Sicherung.</p>}
+      {list?.map(b => (
+        <div key={b.name} className="line" style={{ cursor: 'default' }}>
+          <Icon n="archive" s={15} /> <span><b style={{ fontWeight: 600 }}>{fmtDate(b.ts)}</b> <small className="mut">({relTime(b.ts)} · {b.files} Dateien · {fmtSize(b.bytes)})</small></span>
+          <span style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
+            <button className="btn" disabled={busy} onClick={() => restore(b)}>Zurückspielen</button>
+            <button className="btn danger" disabled={busy} onClick={() => del(b)}>Löschen</button>
+          </span>
+        </div>
+      ))}
+    </section>
   )
 }
 
