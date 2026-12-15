@@ -273,3 +273,4 @@ kbd { font: inherit; font-size: .82em; padding: 1px 6px; border: 1px solid var(-
 .netlist { display: grid; gap: 8px; } .netrow { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; background: var(--panel2); border: 1px solid var(--line2); border-radius: var(--r2); padding: 8px 12px; } .netrow code { word-break: break-all; }
 .netqrbox { display: flex; align-items: center; gap: 14px; } .netqr { width: 132px; flex: none; background: #fff; padding: 6px; border-radius: 10px; }
 .netqr svg { width: 100%; height: auto; display: block; }
+.warn-box { display: grid; gap: 6px; padding: 12px 14px; border-radius: var(--r2); border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent); background: color-mix(in srgb, var(--warn) 9%, transparent); color: var(--warn); } .warn-box .small { color: var(--fg); }

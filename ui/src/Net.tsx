@@ -3,7 +3,7 @@ import qrcode from 'qrcode-generator'
 import Icon from './Icon'
 import { api, getJson } from './lib'
 
-interface LanInfo { on: boolean; port: number | null; urls: string[]; fp: string | null; auto: boolean; ips: number; port_wanted: number }
+interface LanInfo { on: boolean; port: number | null; urls: string[]; fp: string | null; auto: boolean; ips: number; port_wanted: number; failed: number; last_ip: string | null; firewall: 'open' | 'closed' | 'none' | 'unknown' | null }
 
 function Qr({ text }: { text: string }) {
   let svg = ''
@@ -29,6 +29,13 @@ export default function Net({ say }: { say: (m: string) => void }) {
     <section className="card">
       <h3><Icon n="globe" s={16} /> Zugriff im Netzwerk {i?.on && <span className="badge on">an</span>}</h3>
       <p className="mut small" style={{ margin: 0 }}>Öffne den Tresor von Handy, Tablet oder anderen Computern im selben WLAN oder LAN, solange dieses Programm hier läuft. Die Verbindung ist per HTTPS verschlüsselt. Der Tresor selbst bleibt auf dem Stick.</p>
+      {!!i?.failed && (
+        <div className="warn-box" role="alert">
+          <b><Icon n="warn" s={14} /> {i.failed} fehlgeschlagene Anmeldung{i.failed > 1 ? 'en' : ''} aus dem Netzwerk{i.last_ip ? `, zuletzt von ${i.last_ip}` : ''}.</b>
+          <span className="small">Kennst du das Gerät nicht, schalte den Zugriff aus und ändere dein Master-Passwort.</span>
+          <div><button className="btn" disabled={busy} onClick={() => act('/api/lan/ack')}>Verstanden</button></div>
+        </div>
+      )}
       {!i ? <p className="mut small">…</p> : !i.on ? <>
         {i.ips === 0 && <p className="warn-t small"><Icon n="warn" s={14} /> Kein privates Netzwerk gefunden. Verbinde WLAN oder Kabel.</p>}
         <div><button className="btn primary" disabled={busy || i.ips === 0} onClick={() => act('/api/lan/enable', undefined, 'Netzwerk-Zugriff ist an')}>Im Netzwerk freigeben</button></div>
@@ -37,6 +44,14 @@ export default function Net({ say }: { say: (m: string) => void }) {
           {i.urls.map(u => <div key={u} className="netrow"><code>{u}</code><button className="btn" onClick={() => copy(u)}><Icon n="copy" s={14} /> Kopieren</button></div>)}
         </div>
         {i.urls[0] && <div className="netqrbox"><Qr text={i.urls[0]} /><span className="mut small">Mit der Handy-Kamera scannen, um die erste Adresse zu öffnen.</span></div>}
+        {i.firewall === 'closed' && (
+          <div className="warn-box">
+            <b><Icon n="warn" s={14} /> Die Firewall blockiert wahrscheinlich Port {i.port}.</b>
+            <span className="small">Andere Geräte erreichen die Adresse dann nicht. Ich kann den Port bis zum nächsten Neustart des Rechners öffnen (das Passwortfenster deines Systems fragt dich).</span>
+            <div><button className="btn primary" disabled={busy} onClick={() => act('/api/lan/firewall', undefined, 'Port ist in der Firewall geöffnet')}>Port in der Firewall öffnen</button></div>
+          </div>
+        )}
+        {i.firewall === 'open' && <p className="small ok-t" style={{ margin: 0 }}><Icon n="check" s={14} /> Firewall: Port {i.port} ist offen, andere Geräte im Netzwerk kommen durch.</p>}
         <div>
           <b className="small">Fingerabdruck des Zertifikats</b>
           <p className="mono small" style={{ margin: '4px 0', wordBreak: 'break-all' }}>{i.fp}</p>
@@ -48,10 +63,10 @@ export default function Net({ say }: { say: (m: string) => void }) {
       <details>
         <summary>Sicherheit und Hinweise</summary>
         <ul className="small" style={{ paddingLeft: 18, display: 'grid', gap: 4 }}>
-          <li>Jeder im selben Netzwerk sieht die Anmeldeseite. Schutz bieten das Master-Passwort und eine wachsende Wartezeit nach Fehlversuchen. Schalte das nie in öffentlichen WLANs (Café, Hotel) ein.</li>
+          <li>Jeder im selben Netzwerk sieht die Anmeldeseite. Schutz bieten das Master-Passwort und eine wachsende Wartezeit nach Fehlversuchen (bis 17 Minuten). Schalte das nie in öffentlichen WLANs (Café, Hotel) ein.</li>
           <li>Nur Geräte aus privaten Netzen werden angenommen. Stick einrichten, Beenden und Bitwarden-Anbindung gibt es über das Netzwerk nicht, und einen neuen Tresor kann man nur an diesem Gerät anlegen.</li>
           <li>„Sperren“ sperrt den Tresor für alle Geräte. Mit „Beenden“ oder dem Abziehen des Sticks ist der Zugang weg.</li>
-          <li>Erreichen andere Geräte die Adresse nicht, blockiert meist die Firewall den Port {i?.port ?? i?.port_wanted ?? 47832}. Windows fragt beim ersten Mal („Zugriff zulassen“, nur private Netzwerke). Fedora: <code>sudo firewall-cmd --add-port={i?.port ?? i?.port_wanted ?? 47832}/tcp</code>.</li>
+          <li>Das Programm lauscht auf allen Netzwerkschnittstellen. Erreichen andere Geräte die Adresse trotzdem nicht, blockiert die Firewall den Port {i?.port ?? i?.port_wanted ?? 47832}. Windows fragt beim ersten Mal („Zugriff zulassen“, nur private Netzwerke). Andere Linux-Firewalls: Port {i?.port ?? i?.port_wanted ?? 47832}/tcp freigeben (z. B. <code>sudo ufw allow {i?.port ?? i?.port_wanted ?? 47832}/tcp</code>).</li>
         </ul>
       </details>
     </section>

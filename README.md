@@ -98,8 +98,8 @@ Was dabei gilt:
 - **Standardmäßig aus.** Nach jedem Start schaltest du es neu ein, oder du setzt den Haken „Nach dem Entsperren automatisch einschalten“.
 - **Nur private Netze.** Clients außerhalb von `10.x`, `172.16–31.x`, `192.168.x`, Link-Local und ULA werden abgewiesen. Der Host-Header wird geprüft (Schutz vor DNS-Rebinding).
 - **Weniger Rechte als am Gerät.** Über das Netzwerk gibt es kein Beenden, kein Stick-Einrichten, keine Bitwarden-Anbindung und keine Netzwerk-Einstellungen. Einen neuen Tresor legst du nur am Gerät an.
-- **Brute-Force-Bremse.** Nach 5 Fehlversuchen steigt die Wartezeit (2, 4, 8 … höchstens 64 Sekunden), getrennt für Gerät und Netzwerk. Ein Angreifer im WLAN kann dich also nicht aussperren.
-- **Firewall.** Erreichen andere Geräte die Adresse nicht, blockiert meist die Firewall den Port 47832. Windows fragt beim ersten Mal („Zugriff zulassen“, nur private Netzwerke). Unter Fedora: `sudo firewall-cmd --add-port=47832/tcp`.
+- **Brute-Force-Bremse.** Nach 5 Fehlversuchen steigt die Wartezeit (2, 4, 8 … höchstens 17 Minuten), getrennt für Gerät und Netzwerk. Ein Angreifer im WLAN kann dich also nicht aussperren. Fehlversuche aus dem Netzwerk zeigt dir die Einstellungsseite am Gerät mit der Adresse des Absenders an, bis du sie bestätigst.
+- **Firewall.** Das Programm lauscht auf allen Netzwerkschnittstellen (`0.0.0.0`). Ob der Port von außen ankommt, entscheidet die Firewall des Rechners: Fedora Workstation lässt Ports ab 1025 bereits zu, Windows fragt beim ersten Mal („Zugriff zulassen“, nur private Netzwerke). Blockiert firewalld den Port, bietet die Oberfläche „Port in der Firewall öffnen“ an (gilt bis zum Neustart); sonst: `sudo firewall-cmd --add-port=47832/tcp`.
 - **Nicht in öffentlichen WLANs** (Café, Hotel, Bahn) einschalten: Jeder dort sieht die Anmeldeseite und kann Passwörter raten.
 - „Sperren“ sperrt den Tresor für alle Geräte. „Beenden“ oder das Abziehen des Sticks beendet den Zugang.
 

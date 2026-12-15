@@ -143,6 +143,8 @@ struct St {
     lan: Option<Lan>, // HTTPS-Zugang im lokalen Netzwerk (nur auf Wunsch, nur bei entsperrtem Tresor eingeschaltet)
     lan_tx: Option<mpsc::Sender<Job>>,
     fails: [(u32, u64); 2], // Fehlversuche und Sperre bis (Unix-Zeit); 0 = dieses Gerät, 1 = Netzwerk
+    lan_alerts: u32,        // Fehlversuche aus dem Netzwerk, bis der Nutzer am Gerät sie bestätigt
+    lan_last_ip: Option<String>, // Adresse des letzten fehlgeschlagenen Netzwerk-Versuchs (Hinweis für den Nutzer am Gerät)
 }
 
 /// Laufender Netzwerk-Zugang.
@@ -684,11 +686,15 @@ fn throttled(st: &St, who: usize) -> Option<u64> {
     (st.fails[who].1 > n).then(|| st.fails[who].1 - n)
 }
 
-fn failed(st: &mut St, who: usize) {
+fn failed(st: &mut St, who: usize, ip: Option<String>) {
     let f = &mut st.fails[who];
     f.0 += 1;
     if f.0 >= 5 {
-        f.1 = now() + (1u64 << (f.0 - 4).min(6)); // 2, 4, 8 … höchstens 64 Sekunden
+        f.1 = now() + (1u64 << (f.0 - 4).min(10)); // 2, 4, 8 … höchstens 1024 Sekunden (17 Minuten)
+    }
+    if who == 1 {
+        st.lan_last_ip = ip;
+        st.lan_alerts += 1;
     }
 }
 
@@ -710,6 +716,40 @@ fn lan_auto(st: &mut St) {
     }
 }
 
+/// Firewall des Rechners (nur firewalld unter Linux): "open", "closed", "none" (keine/andere Firewall) oder "unknown".
+fn firewall_state(port: u16) -> &'static str {
+    if !cfg!(target_os = "linux") {
+        return "unknown";
+    }
+    let run = |args: &[&str]| Command::new("firewall-cmd").args(args).output();
+    match run(&["--state"]) {
+        Ok(o) if String::from_utf8_lossy(&o.stdout).trim() == "running" => {
+            match run(&[&format!("--query-port={port}/tcp")]) {
+                Ok(o) if o.status.success() => "open",
+                Ok(_) => "closed",
+                Err(_) => "unknown",
+            }
+        }
+        _ => "none",
+    }
+}
+
+/// Port in der Firewall öffnen (firewalld, nur bis zum Neustart; das Passwortfenster des Systems fragt der Nutzer am Gerät).
+fn firewall_open(port: u16) -> Result<(), String> {
+    let o = Command::new("pkexec")
+        .args(["firewall-cmd", &format!("--add-port={port}/tcp")])
+        .output()
+        .map_err(|e| format!("pkexec nicht verfügbar: {e}"))?;
+    if o.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Firewall nicht geändert: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ))
+    }
+}
+
 fn lan_info(st: &St) -> serde_json::Value {
     let urls: Vec<String> = st.lan.as_ref().map_or(vec![], |l| {
         let mut v: Vec<String> = net::local_ips()
@@ -725,6 +765,8 @@ fn lan_info(st: &St) -> serde_json::Value {
         "on": st.lan.is_some(), "port": st.lan.as_ref().map(|l| l.port), "urls": urls,
         "fp": st.lan.as_ref().map(|l| l.fp.clone()), "auto": lan_auto_flag(st),
         "ips": net::local_ips().len(), "port_wanted": LAN_PORT,
+        "failed": st.lan_alerts, "last_ip": st.lan_last_ip,
+        "firewall": st.lan.as_ref().map(|l| firewall_state(l.port)),
     })
 }
 
@@ -949,7 +991,7 @@ fn handle(st: &mut St, rq: &mut Request, lan: bool) -> Resp {
             }
             let rec = if hdr_name(&st.dir).exists() {
                 if !st.unlock(&pw) {
-                    failed(st, who);
+                    failed(st, who, rq.remote_addr().map(|a| a.ip().to_string()));
                     return text(403, "falsches Passwort");
                 }
                 None
@@ -989,7 +1031,7 @@ fn handle(st: &mut St, rq: &mut Request, lan: bool) -> Resp {
                 );
             }
             if !st.recover(&p.a, &p.b) {
-                failed(st, who);
+                failed(st, who, rq.remote_addr().map(|a| a.ip().to_string()));
                 return text(403, "Recovery-Key ungültig");
             }
             st.fails[who] = (0, 0);
@@ -1419,6 +1461,19 @@ fn handle(st: &mut St, rq: &mut Request, lan: bool) -> Resp {
             Ok(()) => json(&lan_info(st)),
             Err(e) => text(500, &e),
         },
+        (Method::Post, ["api", "lan", "firewall"]) => {
+            let Some(port) = st.lan.as_ref().map(|l| l.port) else {
+                return text(409, "Netzwerk-Zugriff ist aus");
+            };
+            match firewall_open(port) {
+                Ok(()) => json(&lan_info(st)),
+                Err(e) => text(500, &e),
+            }
+        }
+        (Method::Post, ["api", "lan", "ack"]) => {
+            st.lan_alerts = 0;
+            json(&lan_info(st))
+        }
         (Method::Post, ["api", "lan", "disable"]) => {
             lan_disable(st);
             json(&lan_info(st))
@@ -1837,6 +1892,8 @@ fn serve() {
         lan: None,
         lan_tx: None,
         fails: [(0, 0); 2],
+        lan_alerts: 0,
+        lan_last_ip: None,
     };
     let (tx, rx) = mpsc::channel::<Job>();
     st.lan_tx = Some(tx.clone());
@@ -1920,6 +1977,8 @@ mod tests {
             lan: None,
             lan_tx: None,
             fails: [(0, 0); 2],
+            lan_alerts: 0,
+            lan_last_ip: None,
         }
     }
     fn tmp() -> PathBuf {
@@ -1940,13 +1999,13 @@ mod tests {
     fn login_throttle_grows_and_is_separate_per_origin() {
         let mut a = mk(&tmp());
         for _ in 0..4 {
-            failed(&mut a, 1);
+            failed(&mut a, 1, None);
         }
         assert!(
             throttled(&a, 1).is_none(),
             "bis 4 Fehlversuche keine Sperre"
         );
-        failed(&mut a, 1);
+        failed(&mut a, 1, None);
         let w = throttled(&a, 1).expect("ab dem 5. Fehlversuch gesperrt");
         assert!((1..=2).contains(&w));
         assert!(
@@ -1954,9 +2013,9 @@ mod tests {
             "Gerät bleibt frei, wenn das Netzwerk geraten wird"
         );
         for _ in 0..20 {
-            failed(&mut a, 1);
+            failed(&mut a, 1, None);
         }
-        assert!(throttled(&a, 1).unwrap() <= 64, "Wartezeit ist begrenzt");
+        assert!(throttled(&a, 1).unwrap() <= 1024, "Wartezeit ist begrenzt");
     }
 
     #[test]
