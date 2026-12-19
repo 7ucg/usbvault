@@ -142,8 +142,11 @@ struct St {
     bw_remember: bool, // Anmeldezustand von bw verschlüsselt im Tresor merken (Datei bw-state.enc)
     lan: Option<Lan>, // HTTPS-Zugang im lokalen Netzwerk (nur auf Wunsch, nur bei entsperrtem Tresor eingeschaltet)
     lan_tx: Option<mpsc::Sender<Job>>,
-    fails: [(u32, u64); 2], // Fehlversuche und Sperre bis (Unix-Zeit); 0 = dieses Gerät, 1 = Netzwerk
-    lan_alerts: u32,        // Fehlversuche aus dem Netzwerk, bis der Nutzer am Gerät sie bestätigt
+    fails: (u32, u64), // Fehlversuche und Sperre-bis am Gerät (Zähler, Sperre-bis)
+    /// Netzwerk: Fehlversuche und Sperre-bis je Quell-IP (Zähler, Sperre-bis). So kann ein
+    /// Angreifer im WLAN nicht den legitimen Netzwerk-Nutzer aussperren.
+    lan_fails: std::collections::HashMap<String, (u32, u64)>,
+    lan_alerts: u32, // Fehlversuche aus dem Netzwerk, bis der Nutzer am Gerät sie bestätigt
     lan_last_ip: Option<String>, // Adresse des letzten fehlgeschlagenen Netzwerk-Versuchs (Hinweis für den Nutzer am Gerät)
 }
 
@@ -162,7 +165,27 @@ struct Job {
     rq: Request,
     lan: bool,
     body: Option<Vec<u8>>,
+    _conn: Option<ConnGuard>, // hält die Verbindungszählung am Geräte-Port, bis die Antwort raus ist (wirkt nur per Drop)
 }
+
+/// Begrenzt gleichzeitige Verbindungen am Geräte-Port (dort gibt es sonst kein Limit → lokale
+/// Ressourcen-Erschöpfung). Gibt das Limit beim Drop wieder frei.
+struct ConnGuard(Arc<AtomicUsize>);
+impl ConnGuard {
+    fn acquire(c: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        if c.fetch_add(1, Ordering::Relaxed) >= max {
+            c.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(ConnGuard(c.clone()))
+    }
+}
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+const DEVICE_MAX_CONNS: usize = 256;
 
 thread_local! {
     static PREBODY: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
@@ -211,6 +234,12 @@ fn open(key: &Key, aad: &str, data: &[u8]) -> Option<Vec<u8>> {
         },
     )
     .ok()
+}
+
+/// Plausible Argon2id-Parameter. Der Header liegt ungeschützt auf dem Stick; absurde Werte
+/// (z. B. m = u32::MAX) würden `Params::new` paniken lassen → lokaler DoS über einen manipulierten Stick.
+fn kdf_params_ok(m: u32, t: u32, p: u32) -> bool {
+    (8..=1 << 20).contains(&m) && (1..=64).contains(&t) && (1..=64).contains(&p)
 }
 
 fn kdf(pw: &[u8], salt: &[u8], (m, t, p): (u32, u32, u32)) -> Key {
@@ -331,6 +360,9 @@ impl St {
 
     fn vault_key(&self, pw: &str) -> Option<Key> {
         let h = self.header()?;
+        if !kdf_params_ok(h.m, h.t, h.p) {
+            return None;
+        }
         let kek = kdf(pw.as_bytes(), &hex::decode(&h.salt).ok()?, (h.m, h.t, h.p));
         open(&kek, "vk", &hex::decode(&h.wrap).ok()?)?
             .try_into()
@@ -500,9 +532,11 @@ impl St {
             .unwrap_or_else(|| self.dir.join("backups"))
     }
 
-    /// Kopiert die (bereits verschlüsselten) Tresor-Dateien nach backups/backup-<unix>. Liefert (Name, Dateien, Bytes).
+    /// Kopiert die (bereits verschlüsselten) Tresor-Dateien nach backups/backup-<unix>-<hex>.
+    /// Zufallssuffix: zwei Sicherungen in derselben Sekunde dürfen sich nicht überschreiben, sonst
+    /// zerstört das Sicherheitsnetz beim Zurückspielen die Quelle.
     fn create_backup(&self, now: u64) -> Result<(String, usize, u64), String> {
-        let name = format!("backup-{now}");
+        let name = format!("backup-{now}-{}", rand_hex(2));
         let to = self.backups_dir().join(&name);
         fs::create_dir_all(&to).map_err(|e| e.to_string())?;
         let (mut n, mut bytes) = (0, 0);
@@ -587,25 +621,38 @@ impl St {
     }
 }
 
-/// "backup-<unix>" → Zeitstempel; alles andere (auch Pfadtrenner) wird abgelehnt.
+/// "backup-<unix>" oder "backup-<unix>-<hex>" → Zeitstempel; alles andere (auch Pfadtrenner) wird abgelehnt.
 fn valid_backup_name(n: &str) -> Option<u64> {
-    n.strip_prefix("backup-")
-        .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()))
-        .and_then(|t| t.parse().ok())
+    let rest = n.strip_prefix("backup-")?;
+    let (ts, suffix) = match rest.split_once('-') {
+        Some((ts, s)) => (ts, Some(s)),
+        None => (rest, None),
+    };
+    if ts.is_empty() || !ts.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if suffix.is_some_and(|s| s.is_empty() || !s.chars().all(|c| c.is_ascii_hexdigit())) {
+        return None;
+    }
+    ts.parse().ok()
+}
+
+/// CSP je Inhaltstyp. HTML bekommt `frame-ancestors 'none'` (kein Clickjacking durch fremde Seiten).
+fn csp_for(ctype: &str) -> &'static str {
+    if ctype.starts_with("text/html") {
+        "default-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; worker-src blob:; frame-ancestors 'none'"
+    } else {
+        "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'"
+    }
 }
 
 fn reply(code: u16, ctype: &str, body: Vec<u8>) -> Resp {
     let mut r = Response::from_data(body).with_status_code(code);
-    let csp = if ctype.starts_with("text/html") {
-        "default-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; worker-src blob:"
-    } else {
-        "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'"
-    };
     for (k, v) in [
         ("Content-Type", ctype),
         ("Cache-Control", "no-store"),
         ("X-Content-Type-Options", "nosniff"),
-        ("Content-Security-Policy", csp),
+        ("Content-Security-Policy", csp_for(ctype)),
     ] {
         r.add_header(Header::from_bytes(k, v).unwrap());
     }
@@ -675,6 +722,16 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Normalisiert einen neuen Eintrag: alle Server-Felder werden gesetzt, vom Client gelieferte
+/// Werte werden überschrieben. Sonst könnte ein POST einen Eintrag direkt in den Papierkorb legen
+/// (unsichtbar, wird nie aufgeräumt) oder einen falschen Verlauf einschleusen.
+fn fresh_item(mut it: Item, ts: u64) -> Item {
+    it.id = rand_hex(8);
+    (it.size, it.stored, it.ts) = (0, 0, ts);
+    (it.mtime, it.deleted, it.history) = (ts, 0, Vec::new());
+    it
+}
+
 #[derive(Deserialize)]
 struct Pair {
     #[serde(default)]
@@ -683,21 +740,51 @@ struct Pair {
     b: String,
 }
 
-/// Sekunden bis zum nächsten erlaubten Anmeldeversuch (nach 5 Fehlversuchen immer länger, getrennt für Gerät und Netzwerk).
-fn throttled(st: &St, who: usize) -> Option<u64> {
+/// Sekunden bis zum nächsten erlaubten Anmeldeversuch (nach 5 Fehlversuchen immer länger).
+/// Am Gerät ein einziger Zähler (`who == 0`); im Netzwerk je Quell-IP, damit ein Angreifer nicht
+/// den legitimen Nutzer aussperrt.
+fn throttled(st: &St, who: usize, ip: Option<&str>) -> Option<u64> {
     let n = now();
-    (st.fails[who].1 > n).then(|| st.fails[who].1 - n)
+    let (_, until) = if who == 0 {
+        st.fails
+    } else {
+        match ip.and_then(|i| st.lan_fails.get(i)) {
+            Some(f) => *f,
+            None => return None,
+        }
+    };
+    (until > n).then(|| until - n)
 }
 
-fn failed(st: &mut St, who: usize, ip: Option<String>) {
-    let f = &mut st.fails[who];
+fn failed(st: &mut St, who: usize, ip: Option<&str>) {
+    // Ein Eintrag je Quell-IP; die Map wächst nur mit unterschiedlichen Absenderadressen
+    // (TCP-Quell-IPs sind nicht fälschbar). shortcut: harte Obergrenze, danach komplett leeren.
+    if who == 1 && st.lan_fails.len() > 4096 {
+        st.lan_fails.clear();
+    }
+    let f = if who == 0 {
+        &mut st.fails
+    } else {
+        st.lan_fails
+            .entry(ip.unwrap_or("?").to_string())
+            .or_insert((0, 0))
+    };
     f.0 += 1;
     if f.0 >= 5 {
         f.1 = now() + (1u64 << (f.0 - 4).min(10)); // 2, 4, 8 … höchstens 1024 Sekunden (17 Minuten)
     }
     if who == 1 {
-        st.lan_last_ip = ip;
+        st.lan_last_ip = ip.map(String::from);
         st.lan_alerts += 1;
+    }
+}
+
+/// Nach erfolgreicher Anmeldung den Zähler der betreffenden Quelle zurücksetzen.
+fn reset_fails(st: &mut St, who: usize, ip: Option<&str>) {
+    if who == 0 {
+        st.fails = (0, 0);
+    } else {
+        st.lan_fails.remove(ip.unwrap_or("?"));
     }
 }
 
@@ -933,6 +1020,7 @@ fn lan_listener(server: Arc<Server>, tx: mpsc::Sender<Job>) {
                 rq,
                 lan: true,
                 body,
+                _conn: None,
             });
         });
     }
@@ -1034,6 +1122,7 @@ fn handle(st: &mut St, rq: &mut Request, lan: bool) -> Resp {
         );
         r
     };
+    let sip: Option<String> = peer.map(|a| a.ip().to_string());
 
     match (&method, parts.as_slice()) {
         (Method::Get, [""]) => {
@@ -1044,21 +1133,28 @@ fn handle(st: &mut St, rq: &mut Request, lan: bool) -> Resp {
             );
         }
         (Method::Get, ["api", "state"]) => {
+            let authed = session(st, rq);
+            // Über das Netzwerk ohne Sitzung keine Laufwerksdaten preisgeben (werden nur am Gerät gebraucht).
+            let drive = if lan && !authed {
+                serde_json::json!({ "ok": false, "kind": "", "device": "" })
+            } else {
+                serde_json::to_value(&st.drive).unwrap_or_default()
+            };
             return json(&serde_json::json!({
                 "exists": hdr_name(&st.dir).exists(),
                 "legacy": st.dir.join("salt").exists() && !hdr_name(&st.dir).exists(),
-                "unlocked": session(st, rq),
+                "unlocked": authed,
                 "dir": if lan { String::new() } else { st.dir.display().to_string() },
                 "lan": lan,
                 "port": lp,
-                "drive": st.drive,
+                "drive": drive,
                 "platform": { "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "version": env!("CARGO_PKG_VERSION") },
             }));
         }
         (Method::Post, ["api", "unlock"]) => {
             let pw = String::from_utf8_lossy(&body(rq)).to_string();
             let who = usize::from(lan);
-            if let Some(w) = throttled(st, who) {
+            if let Some(w) = throttled(st, who, sip.as_deref()) {
                 return text(
                     429,
                     &format!("Zu viele Versuche. Bitte {w} Sekunden warten."),
@@ -1069,7 +1165,7 @@ fn handle(st: &mut St, rq: &mut Request, lan: bool) -> Resp {
             }
             let rec = if hdr_name(&st.dir).exists() {
                 if !st.unlock(&pw) {
-                    failed(st, who, peer.map(|a| a.ip().to_string()));
+                    failed(st, who, sip.as_deref());
                     return text(403, "falsches Passwort");
                 }
                 None
@@ -1091,7 +1187,7 @@ fn handle(st: &mut St, rq: &mut Request, lan: bool) -> Resp {
                 };
                 Some(rk)
             };
-            st.fails[who] = (0, 0);
+            reset_fails(st, who, sip.as_deref());
             if !lan {
                 lan_auto(st);
             }
@@ -1102,17 +1198,17 @@ fn handle(st: &mut St, rq: &mut Request, lan: bool) -> Resp {
                 return text(400, "json");
             };
             let who = usize::from(lan);
-            if let Some(w) = throttled(st, who) {
+            if let Some(w) = throttled(st, who, sip.as_deref()) {
                 return text(
                     429,
                     &format!("Zu viele Versuche. Bitte {w} Sekunden warten."),
                 );
             }
             if !st.recover(&p.a, &p.b) {
-                failed(st, who, peer.map(|a| a.ip().to_string()));
+                failed(st, who, sip.as_deref());
                 return text(403, "Recovery-Key ungültig");
             }
-            st.fails[who] = (0, 0);
+            reset_fails(st, who, sip.as_deref());
             if !lan {
                 lan_auto(st);
             }
@@ -1604,12 +1700,11 @@ fn handle(st: &mut St, rq: &mut Request, lan: bool) -> Resp {
             let ts = now();
             let mut made = Vec::new();
             for b in list {
-                let mut it = b.item;
+                let it = b.item;
                 if !KINDS.contains(&it.kind.as_str()) || it.kind == "file" {
                     continue; // Dateien nur über den normalen Upload
                 }
-                (it.id, it.size, it.stored, it.ts) = (rand_hex(8), 0, 0, ts);
-                (it.mtime, it.deleted, it.history) = (ts, 0, vec![]);
+                let mut it = fresh_item(it, ts);
                 if let (Some(c), true) = (b.content, blob_kind(&it.kind)) {
                     let sealed = seal(&key, &it.id, &pack(&it.name, c.as_bytes()));
                     atomic_write(&st.dir.join(format!("{}.bin", it.id)), &sealed)
@@ -1623,19 +1718,13 @@ fn handle(st: &mut St, rq: &mut Request, lan: bool) -> Resp {
             json(&made)
         }
         (Method::Post, ["api", "item"]) => {
-            let Ok(mut it) = serde_json::from_slice::<Item>(&body(rq)) else {
+            let Ok(it) = serde_json::from_slice::<Item>(&body(rq)) else {
                 return text(400, "json");
             };
             if !KINDS.contains(&it.kind.as_str()) {
                 return text(400, "kind");
             }
-            it.id = rand_hex(8);
-            it.size = 0;
-            it.stored = 0;
-            it.ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
+            let it = fresh_item(it, now());
             st.items.push(it.clone());
             st.save_index();
             json(&it)
@@ -1969,19 +2058,26 @@ fn serve() {
         bw_remember,
         lan: None,
         lan_tx: None,
-        fails: [(0, 0); 2],
+        fails: (0, 0),
+        lan_fails: Default::default(),
         lan_alerts: 0,
         lan_last_ip: None,
     };
     let (tx, rx) = mpsc::channel::<Job>();
     st.lan_tx = Some(tx.clone());
+    let conns = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         for rq in server.incoming_requests() {
+            let Some(conn) = ConnGuard::acquire(&conns, DEVICE_MAX_CONNS) else {
+                let _ = rq.respond(text(503, "ausgelastet"));
+                continue;
+            };
             if tx
                 .send(Job {
                     rq,
                     lan: false,
                     body: None,
+                    _conn: Some(conn),
                 })
                 .is_err()
             {
@@ -1989,7 +2085,10 @@ fn serve() {
             }
         }
     });
-    for Job { mut rq, lan, body } in rx {
+    for Job {
+        mut rq, lan, body, ..
+    } in rx
+    {
         PREBODY.with(|p| *p.borrow_mut() = body);
         let r = handle(&mut st, &mut rq, lan);
         PREBODY.with(|p| *p.borrow_mut() = None);
@@ -2054,7 +2153,8 @@ mod tests {
             bw_remember: false,
             lan: None,
             lan_tx: None,
-            fails: [(0, 0); 2],
+            fails: (0, 0),
+            lan_fails: Default::default(),
             lan_alerts: 0,
             lan_last_ip: None,
         }
@@ -2088,26 +2188,143 @@ mod tests {
     }
 
     #[test]
-    fn login_throttle_grows_and_is_separate_per_origin() {
+    fn login_throttle_is_per_client_ip_and_separate_from_device() {
         let mut a = mk(&tmp());
         for _ in 0..4 {
-            failed(&mut a, 1, None);
+            failed(&mut a, 1, Some("10.0.0.9"));
         }
         assert!(
-            throttled(&a, 1).is_none(),
+            throttled(&a, 1, Some("10.0.0.9")).is_none(),
             "bis 4 Fehlversuche keine Sperre"
         );
-        failed(&mut a, 1, None);
-        let w = throttled(&a, 1).expect("ab dem 5. Fehlversuch gesperrt");
+        failed(&mut a, 1, Some("10.0.0.9"));
+        let w = throttled(&a, 1, Some("10.0.0.9")).expect("ab dem 5. Fehlversuch gesperrt");
         assert!((1..=2).contains(&w));
         assert!(
-            throttled(&a, 0).is_none(),
+            throttled(&a, 1, Some("10.0.0.8")).is_none(),
+            "eine andere IP wird nicht mitgesperrt"
+        );
+        assert!(
+            throttled(&a, 0, None).is_none(),
             "Gerät bleibt frei, wenn das Netzwerk geraten wird"
         );
-        for _ in 0..20 {
-            failed(&mut a, 1, None);
+        reset_fails(&mut a, 1, Some("10.0.0.9"));
+        assert!(
+            throttled(&a, 1, Some("10.0.0.9")).is_none(),
+            "erfolgreiche Anmeldung hebt die Sperre auf"
+        );
+        for _ in 0..30 {
+            failed(&mut a, 1, Some("10.0.0.9"));
         }
-        assert!(throttled(&a, 1).unwrap() <= 1024, "Wartezeit ist begrenzt");
+        assert!(
+            throttled(&a, 1, Some("10.0.0.9")).unwrap() <= 1024,
+            "Wartezeit ist begrenzt"
+        );
+    }
+
+    #[test]
+    fn device_throttle_is_separate_from_network() {
+        let mut a = mk(&tmp());
+        for _ in 0..5 {
+            failed(&mut a, 0, None);
+        }
+        assert!(
+            throttled(&a, 0, None).is_some(),
+            "5 Fehlversuche am Gerät sperren"
+        );
+        assert!(
+            throttled(&a, 1, Some("1.2.3.4")).is_none(),
+            "Netzwerk bleibt frei"
+        );
+        reset_fails(&mut a, 0, None);
+        assert!(throttled(&a, 0, None).is_none());
+    }
+
+    #[test]
+    fn new_items_are_normalized_against_client_fields() {
+        let mut it = item("client-id", "s");
+        it.deleted = 999_999_999;
+        it.mtime = 5;
+        it.history = vec![Hist {
+            ts: 1,
+            secret: "leak".into(),
+        }];
+        let n = fresh_item(it, 1000);
+        assert_ne!(n.id, "client-id", "id wird neu vergeben");
+        assert_eq!((n.size, n.stored, n.ts), (0, 0, 1000));
+        assert_eq!(
+            (n.mtime, n.deleted, n.history.len()),
+            (1000, 0, 0),
+            "Papierkorb/Verlauf des Clients werden verworfen"
+        );
+    }
+
+    #[test]
+    fn backups_in_same_second_do_not_collide() {
+        let root = tmp();
+        let dir = root.join("vault");
+        let mut a = mk(&dir);
+        a.create("master-pw-1").unwrap();
+        a.items.push(item("a", "p"));
+        a.save_index();
+        let (n1, _, _) = a.create_backup(1000).unwrap();
+        let (n2, _, _) = a.create_backup(1000).unwrap();
+        assert_ne!(
+            n1, n2,
+            "zwei Sicherungen in derselben Sekunde bleiben getrennt"
+        );
+        assert_eq!(valid_backup_name(&n1), Some(1000));
+        assert_eq!(
+            a.list_backups().len(),
+            2,
+            "beide Sicherungen sind vorhanden"
+        );
+        assert!(valid_backup_name("backup-1000-abcd") == Some(1000));
+        assert!(valid_backup_name("backup-1000-").is_none(), "leeres Suffix");
+        assert!(
+            valid_backup_name("backup-1000-xYz!").is_none(),
+            "kein Hex-Suffix"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn absurd_kdf_params_do_not_panic() {
+        let dir = tmp();
+        let mut a = mk(&dir);
+        a.create("master-pw-1").unwrap();
+        let mut h = a.header().unwrap();
+        (h.m, h.t, h.p) = (u32::MAX, u32::MAX, u32::MAX);
+        a.write_header(&h);
+        assert!(
+            !mk(&dir).unlock("master-pw-1"),
+            "absurde m/t/p werden abgelehnt statt zu paniken"
+        );
+        assert!(kdf_params_ok(131_072, 3, 2) && !kdf_params_ok(u32::MAX, 3, 2));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn html_csp_blocks_framing() {
+        assert!(
+            csp_for("text/html; charset=utf-8").contains("frame-ancestors 'none'"),
+            "HTML-CSP verbietet Framing"
+        );
+        assert!(!csp_for("application/json").contains("frame-ancestors"));
+    }
+
+    #[test]
+    fn device_connections_are_capped() {
+        let c = Arc::new(AtomicUsize::new(0));
+        let g1 = ConnGuard::acquire(&c, 2).unwrap();
+        let g2 = ConnGuard::acquire(&c, 2).unwrap();
+        assert!(
+            ConnGuard::acquire(&c, 2).is_none(),
+            "über dem Limit wird abgewiesen"
+        );
+        drop(g1);
+        assert!(ConnGuard::acquire(&c, 2).is_some(), "Platz ist wieder frei");
+        drop(g2);
     }
 
     #[test]

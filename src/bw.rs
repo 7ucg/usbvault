@@ -46,12 +46,29 @@ pub fn command(cli: &Cli, data_dir: &Path) -> Command {
 }
 
 /// Nur http(s)-Adressen ohne Leerzeichen/Steuerzeichen (landet als Argument bei `bw config server`).
+/// Der Host wird exakt geprüft: `http://` nur für die eigene Maschine, sonst würde ein Präfix wie
+/// `http://127.0.0.1.evil.example` fälschlich durchgehen.
 pub fn valid_server(s: &str) -> bool {
-    (s.starts_with("https://")
-        || s.starts_with("http://localhost")
-        || s.starts_with("http://127.0.0.1"))
-        && s.len() < 200
-        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+    if s.len() >= 200 || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let (https, rest) = if let Some(r) = s.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostname = host.split(':').next().unwrap_or("");
+    if hostname.is_empty()
+        || !hostname
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return false;
+    }
+    https || hostname == "localhost" || hostname == "127.0.0.1"
 }
 
 /// E-Mail-Adresse für `bw login <email>`: keine Leerzeichen/Steuerzeichen, kein führendes '-' (Argument-Einschleusung).
@@ -411,6 +428,8 @@ mod tests {
                 && !valid_server("https://a b")
                 && !valid_server("https://x\n--evil")
                 && !valid_server("http://evil.example")
+                && !valid_server("http://127.0.0.1.evil.example")
+                && !valid_server("http://localhost.evil.example")
         );
     }
 

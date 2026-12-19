@@ -12,6 +12,12 @@ hex = "0.4.3"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tiny_http = { version = "0.12.0", features = ["ssl-rustls"] }
-rcgen = { version = "0.11", default-features = false, features = ["pem"] }
+rcgen = { version = "0.13", features = ["pem"] }
 sha2 = "0.10"
 time = "0.3"
+
+# Gepatchtes tiny_http (vendor/, 0.12.0): der Drop von EqualReader allokierte die vom Client
+# deklarierte Content-Length als Puffer → ein einzelner Request konnte den Prozess abbrechen
+# (DoS, tiny-http Issue #252). Der Vendor enthält die Korrektur (feste Puffergröße).
+[patch.crates-io]
+tiny_http = { path = "vendor/tiny_http" }
