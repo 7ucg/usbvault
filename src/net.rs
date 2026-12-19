@@ -252,7 +252,7 @@ pub const RENEW_AFTER: u64 = 700 * 86_400;
 
 /// Selbstsigniertes Zertifikat für die angegebenen Namen. fp = SHA-256 des Zertifikats (zum Vergleichen beim ersten Verbinden).
 pub fn make_cert(names: &[String], now: u64) -> Result<Cert, String> {
-    let mut p = rcgen::CertificateParams::new(names.to_vec());
+    let mut p = rcgen::CertificateParams::new(names.to_vec()).map_err(|e| e.to_string())?;
     let mut dn = rcgen::DistinguishedName::new();
     dn.push(rcgen::DnType::CommonName, "USB Vault");
     p.distinguished_name = dn;
@@ -260,14 +260,14 @@ pub fn make_cert(names: &[String], now: u64) -> Result<Cert, String> {
     p.not_before = t - time::Duration::days(1);
     p.not_after = t + time::Duration::days(VALID_DAYS);
     p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-    let c = rcgen::Certificate::from_params(p).map_err(|e| e.to_string())?;
-    let der = c.serialize_der().map_err(|e| e.to_string())?;
+    let key = rcgen::KeyPair::generate().map_err(|e| e.to_string())?;
+    let cert = p.self_signed(&key).map_err(|e| e.to_string())?;
     Ok(Cert {
-        cert_pem: c.serialize_pem().map_err(|e| e.to_string())?,
-        key_pem: c.serialize_private_key_pem(),
+        cert_pem: cert.pem(),
+        key_pem: key.serialize_pem(),
         names: names.to_vec(),
         created: now,
-        fp: fingerprint(&der),
+        fp: fingerprint(cert.der()),
     })
 }
 
