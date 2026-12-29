@@ -5,6 +5,20 @@ Anleitung und Überblick: [README](README.md) · Quellcode: [github.com/7ucg/usb
 
 ## [Unveröffentlicht]
 
+### Sicherheit
+- **DoS über `Content-Length` behoben (kritisch):** Ein einzelner HTTP-Request mit riesigem `Content-Length` konnte den Prozess abbrechen (Speicher-Allokation im `Drop` von `tiny_http`). `tiny_http` liegt jetzt gepatcht als `vendor/tiny_http` bei (feste Puffergröße; tiny-http Issue #252). Gilt für Gerät und Netzwerk-Modus.
+- **TLS-Kette im Netzwerk-Modus aktualisiert:** `rustls` 0.20 → 0.23 und `rcgen` 0.11 → 0.13 (behebt RUSTSEC-2024-0336, RUSTSEC-2025-0009, RUSTSEC-2026-0349; `cargo audit` ist wieder sauber). Anbieter: ring (keine C/NASM-Toolchain nötig).
+- **Fehlversuche im Netzwerk werden je Quell-IP gezählt:** Ein Angreifer im WLAN kann den legitimen Netzwerk-Nutzer nicht mehr aussperren (bisher ein gemeinsamer Zähler für alle Netzwerk-Clients).
+- **CSP:** `frame-ancestors 'none'` ergänzt (kein Clickjacking durch fremde Seiten).
+- **Bitwarden-Serveradresse** wird exakt geprüft (`http://127.0.0.1.evil.example` wird jetzt abgelehnt).
+- **Argon2-Parameter aus `vault.json`** werden auf plausible Werte geprüft (ein manipulierter Stick führt nicht mehr zum Absturz).
+- Über das Netzwerk liefert `/api/state` ohne Sitzung keine Laufwerksdaten mehr.
+
+### Behoben
+- **Sicherungsnamen** bekommen ein Zufallssuffix. Zwei Sicherungen in derselben Sekunde überschreiben sich nicht mehr; das Sicherheitsnetz beim Zurückspielen zerstört die Quelle nicht mehr (stiller Datenverlust behoben).
+- `POST /api/item` übernimmt `deleted`/`history`/`mtime` nicht mehr vom Client (kein direkter Papierkorb-Eintrag, kein gefälschter Verlauf).
+- Der Geräte-Port begrenzt gleichzeitige Verbindungen (lokale Ressourcen-Erschöpfung).
+
 ### Neu
 - Anleitung **Automatisch starten beim Einstecken** (README): Linux per systemd-Benutzerdienst und udisks ohne Root (nur für die UUID des eigenen Sticks), Windows per Startordner oder Aufgabenplanung.
 - **Datei-Viewer und Editor:** Textdateien (txt, md, json, log, conf …) ansehen und bearbeiten, CSV/TSV als Tabelle (sortieren, suchen, bearbeiten, Zeilen/Spalten hinzufügen und löschen), PDF seitenweise mit Zoom und „Text kopieren“ (pdf.js, lokal im Browser). „Neue Textdatei“ und „Neue Tabelle (CSV)“ im Neu-Menü. Beim Speichern bleiben Trennzeichen, Zeilenende und Anführungszeichen-Regeln der CSV erhalten.
